@@ -27,6 +27,7 @@ const { SupportStore, parseLead, parseHours, isOpen, contactFileType } = require
 const {
   RecordingStore, recordingMimeType, recordingKind, sanitizeSpeech, EXTENSIONS: RECORDING_EXTENSIONS, UUID_RE,
 } = require('./lib/recordings');
+const { R2 } = require('./lib/r2');
 
 // ---------------------------------------------------------------------------
 // Configuração
@@ -81,12 +82,18 @@ const LEADS_HOURS = process.env.LEADS_HOURS == null
 const LEADS_TEAM_NAME = sanitizeText(process.env.LEADS_TEAM_NAME, 40) || 'Equipe Unicopag';
 const MAX_LEAD_MESSAGE_LENGTH = 2000;
 
-// Gravações das salas de voz (lib/recordings.js). Retenção 0 = guardar até alguém excluir.
-const RECORDING_RETENTION_DAYS = (() => {
-  const raw = process.env.RECORDING_RETENTION_DAYS;
-  const days = raw == null || raw === '' ? 30 : Number(raw);
+// Gravações das salas de voz (lib/recordings.js). Dias que ficam guardadas antes de serem apagadas sozinhas:
+// áudio (leve) 30 e vídeo 7 por padrão; 0 = guardar até alguém excluir.
+const retentionDays = (raw, fallback) => {
+  const days = raw == null || raw === '' ? fallback : Number(raw);
   return Number.isFinite(days) && days > 0 ? days : 0;
-})();
+};
+const RECORDING_RETENTION = {
+  audio: retentionDays(process.env.RECORDING_RETENTION_DAYS, 30),
+  video: retentionDays(process.env.RECORDING_VIDEO_RETENTION_DAYS, 7),
+};
+// Vídeos vão para o Cloudflare R2 quando R2_ENDPOINT, R2_BUCKET, R2_ACCESS_KEY_ID e R2_SECRET_ACCESS_KEY existem.
+const R2_CLIENT = R2.fromEnv();
 const RECORDING_MAX_MINUTES = Number(process.env.RECORDING_MAX_MINUTES) > 0 ? Number(process.env.RECORDING_MAX_MINUTES) : 240;
 // Tamanho máximo por gravação: o áudio tem ~15 MB por hora e o vídeo (720p), ~400 MB por hora.
 const RECORDING_MAX_BYTES = { audio: 400 * 1024 * 1024, video: 3 * 1024 * 1024 * 1024 };
@@ -143,7 +150,7 @@ function slugify(name) {
 // ---------------------------------------------------------------------------
 const pool = createPool();
 const store = new Store(pool);
-const recordings = new RecordingStore(pool);
+const recordings = new RecordingStore(pool, { r2: R2_CLIENT, prefix: process.env.R2_PREFIX || 'uvoz/gravacoes' });
 
 const app = express();
 app.disable('x-powered-by');
@@ -780,6 +787,10 @@ app.get('/api/recordings/:id/file', asyncRoute(async (req, res) => {
   const rec = await recordings.get(req.params.id);
   if (!rec || !(await recordings.isParticipant(rec.id, userId))) return res.status(404).json({ error: 'Gravação não encontrada.' });
   if (rec.status !== 'ready') return res.status(409).json({ error: 'A gravação ainda não terminou.' });
+  if (rec.storage === 'r2') { // o R2 entrega direto (com Range), por um link que vale 1 hora
+    res.set('Cache-Control', 'private, no-store');
+    return res.redirect(302, recordings.r2Link(rec, { download: !!req.query.download, fileName: recordingFileName(rec) }));
+  }
   const chunks = await recordings.chunkSizes(rec.id);
   const total = chunks.reduce((sum, c) => sum + c.size, 0);
   const range = parseRange(req.headers.range, total);
@@ -1202,10 +1213,15 @@ io.on('connection', async (socket) => {
   });
 
   on('recording:list', async () => ({
-    recordings: (await recordings.list({ userId })).map((r) => ({
-      ...r, kind: recordingKind(r.mimeType), ...(r.status === 'ready' ? recordingLinks(r.id, userId) : {}),
-    })),
-    retentionDays: RECORDING_RETENTION_DAYS,
+    recordings: (await recordings.list({ userId })).map((r) => {
+      const kind = recordingKind(r.mimeType);
+      const days = RECORDING_RETENTION[kind];
+      return {
+        ...r, kind, expiresAt: days ? r.startedAt + days * 86400_000 : null,
+        ...(r.status === 'ready' ? recordingLinks(r.id, userId) : {}),
+      };
+    }),
+    retention: RECORDING_RETENTION,
   }));
 
   on('recording:speech', async (p) => {
@@ -1218,8 +1234,13 @@ io.on('connection', async (socket) => {
     const rec = await recordings.get(p.id);
     if (!rec || !(await recordings.isParticipant(rec.id, userId))) return { error: 'Gravação não encontrada.' };
     if (Number(rec.started_by) !== userId) return { error: 'Só quem gravou pode excluir a gravação.' };
-    if (rec.status === 'recording') return { error: 'Pare a gravação antes de excluí-la.' };
-    await recordings.delete(rec.id);
+    if (rec.status !== 'ready') return { error: 'Espere a gravação terminar de salvar para excluí-la.' };
+    try {
+      await recordings.delete(rec.id);
+    } catch (err) {
+      console.error('[uvoz] erro excluindo gravação:', err.message);
+      return { error: 'Não foi possível apagar o arquivo da gravação agora. Tente de novo em instantes.' };
+    }
     return { ok: true };
   });
 
@@ -1541,20 +1562,33 @@ async function main() {
   await runAttachmentCleanup().catch((err) => console.error('[uvoz] erro limpando anexos:', err));
   setInterval(() => runAttachmentCleanup()
     .catch((err) => console.error('[uvoz] erro limpando anexos:', err)), 60 * 60 * 1000).unref();
-  // Gravações: encerra as que pararam de receber áudio (navegador fechado) e apaga as vencidas.
-  const runRecordingCleanup = async () => {
+  // Gravações: a cada minuto, encerra as que pararam de receber pedaços (navegador fechado) ou que não
+  // terminaram de subir para o R2; a cada hora, apaga as vencidas (do banco e do R2).
+  const finishStaleRecordings = async () => {
     const now = Date.now();
     for (const [id, deadline] of closingRecordings) if (deadline < now) closingRecordings.delete(id);
     // Também as que ainda mostram o aviso na sala: o navegador manda um pedaço a cada 10 s.
     for (const stale of await recordings.stale(now - RECORDING_STALE_MS)) {
       if (closingRecordings.has(stale.id)) continue;
       const rec = await recordings.get(stale.id);
-      if (rec) await finishRecording(rec, null, null);
+      if (rec) {
+        await finishRecording(rec, null, null)
+          .catch((err) => console.error('[uvoz] erro encerrando gravação', stale.id, err.message));
+      }
     }
-    if (RECORDING_RETENTION_DAYS) await recordings.purgeExpired(now - RECORDING_RETENTION_DAYS * 86400_000);
   };
-  setInterval(() => runRecordingCleanup()
+  const purgeExpiredRecordings = async () => {
+    for (const [kind, days] of Object.entries(RECORDING_RETENTION)) {
+      if (!days) continue;
+      const removed = await recordings.purgeExpired(kind, Date.now() - days * 86400_000);
+      if (removed) console.log(`[uvoz] ${removed} gravação(ões) de ${kind === 'video' ? 'vídeo' : 'áudio'} com mais de ${days} dias apagada(s)`);
+    }
+  };
+  setInterval(() => finishStaleRecordings()
     .catch((err) => console.error('[uvoz] erro na limpeza das gravações:', err)), 60 * 1000).unref();
+  purgeExpiredRecordings().catch((err) => console.error('[uvoz] erro apagando gravações vencidas:', err));
+  setInterval(() => purgeExpiredRecordings()
+    .catch((err) => console.error('[uvoz] erro apagando gravações vencidas:', err)), 60 * 60 * 1000).unref();
   loadAssets();
   await auth.purgeExpiredSessions(pool);
   setInterval(() => auth.purgeExpiredSessions(pool).catch(() => {}), 6 * 3600 * 1000).unref();
@@ -1563,6 +1597,8 @@ async function main() {
     console.log(`[uvoz] rodando em http://${HOST}:${PORT}`);
     if (!ACCESS_CODE) console.log('[uvoz] ATENÇÃO: ACCESS_CODE não definido — qualquer pessoa pode criar conta.');
     console.log(`[uvoz] TURN ${TURN_SECRET && TURN_URLS.length ? 'ativo: ' + TURN_URLS.join(', ') : 'desativado (apenas STUN)'}`);
+    console.log(`[uvoz] gravações: vídeos ${R2_CLIENT ? `no R2 (bucket ${R2_CLIENT.bucket})` : 'no banco (R2 não configurado)'}; `
+      + `apagadas depois de ${RECORDING_RETENTION.audio || '∞'} dias (áudio) e ${RECORDING_RETENTION.video || '∞'} dias (vídeo)`);
     for (const [inbox, box] of Object.entries(INBOXES)) {
       console.log(`[uvoz] ${inbox === 'leads' ? 'leads' : 'suporte'}: ${support.agents[inbox].size} atendente(s); horário ${box.hours ? box.hours.text : 'não configurado (sempre aberto)'}`);
     }

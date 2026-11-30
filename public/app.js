@@ -2922,8 +2922,10 @@
     state.socket.emit('recording:list', {}, (res) => {
       if (seq !== recordingsSeq || !recordingsDialog.open) return;
       if (res?.error) return toast(res.error, 'error');
+      const keep = (days, what) => (days ? `${what} por ${days} dia${days === 1 ? '' : 's'}` : null);
+      const kept = [keep(res.retention?.audio, 'áudios'), keep(res.retention?.video, 'vídeos')].filter(Boolean);
       $('#recordings-hint').textContent = 'Aqui ficam as gravações das chamadas em que você estava'
-        + (res.retentionDays ? `, por ${res.retentionDays} dias` : '')
+        + (kept.length ? ` (${kept.join(' e ')}; depois são apagadas sozinhas)` : '')
         + '. Para mandar para a IA, baixe a gravação e o arquivo "Quem falou".';
       const list = $('#recordings-list');
       if (!res.recordings.length) {
@@ -2938,10 +2940,11 @@
     const video = recordingKindOf(r) === 'video';
     const others = r.participants.filter((id) => id !== r.startedBy).map(userName);
     const meta = [
-      ready ? fmtClock(r.durationMs || 0) : 'gravando agora…',
+      ready ? fmtClock(r.durationMs || 0) : r.status === 'finishing' ? 'salvando…' : 'gravando agora…',
       ready ? fmtSize(r.sizeBytes) : null,
       r.startedBy ? `gravada por ${r.startedBy === state.me.id ? 'você' : userName(r.startedBy)}` : null,
       others.length ? `com ${others.join(', ')}` : null,
+      ready && r.expiresAt ? `apagada em ${DATE_FMT.format(r.expiresAt)}` : null,
     ].filter(Boolean).join(' · ');
     const button = (label, onclick, extra = {}) => el('button', { type: 'button', class: 'btn', onclick, ...extra }, label);
     const actions = ready ? [
