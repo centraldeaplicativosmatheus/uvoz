@@ -64,6 +64,8 @@
     divider: new Map(), // key -> lastReadId no momento em que a conversa foi aberta
     typing: new Map(), // key -> Map(userId -> timeout)
     call: null, // { channelId, session }
+    recordings: new Map(), // channelId -> { id, channelId, userId, startedAt }: salas sendo gravadas agora
+    rec: null, // gravação feita por este navegador: { id, channelId, recorder, seq, queue, startedAt, speech, … }
     speaking: new Set(), // socketIds falando
     focusedTile: null,
     detector: null,
@@ -599,7 +601,7 @@
     // "view" vai no handshake para o servidor já devolver as mensagens da conversa aberta junto do init.
     const socket = (state.socket = io({
       // "client" diz ao servidor qual formato de dados este app.js entende (ver CLIENT_VERSION no servidor).
-      auth: (cb) => cb({ token: state.token, view: viewScope() || savedView(), client: 5 }),
+      auth: (cb) => cb({ token: state.token, view: viewScope() || savedView(), client: 6 }),
       transports: ['websocket', 'polling'],
     }));
 
@@ -725,6 +727,10 @@
       scheduleStageRender();
     });
     socket.on('signal', ({ from, data }) => { if (state.call) state.call.session.handleSignal(from, data); });
+    socket.on('recording:state', onRecordingState);
+    socket.on('recording:stop-request', ({ id, byUserId }) => {
+      if (state.rec?.id === id) stopRecording(state.rec, `${userName(byUserId)} parou a gravação.`, 'info');
+    });
   }
 
   function savedView() {
@@ -751,6 +757,8 @@
     state.users = new Map(data.users.map((u) => [u.id, u]));
     userIdx = null;
     state.voice = new Map(data.voice.map((v) => [v.socketId, v]));
+    state.recordings = new Map((data.recordings || []).map((r) => [r.channelId, r]));
+    checkAppVersion(data.version);
     state.dms = new Map(data.dms.map((d) => [d.id, d]));
     state.support = new Map();
     for (const [inbox, queue] of [['support', data.supportQueue], ['leads', data.leadQueue]]) {
@@ -804,6 +812,26 @@
       [...state.unread.keys()].filter((k) => k !== viewKey()).slice(0, 4).forEach(prefetch);
       if (wantsNoiseAI() && window.UVozRTC.NoiseSuppressor.supported()) window.UVozRTC.preloadNoise();
     });
+  }
+
+  // Atualização automática: se o servidor passou a servir outra versão (deploy), a aba recarrega sozinha
+  // assim que estiver livre — fora de chamada, sem gravação salvando, mensagem enviando ou janela aberta.
+  const APP_VERSION = document.querySelector('meta[name="uvoz-version"]')?.content || '';
+  let updateTimer = null;
+  function checkAppVersion(serverVersion) {
+    if (!/^[0-9a-f]{12}$/.test(APP_VERSION) || !serverVersion || serverVersion === APP_VERSION || updateTimer) return;
+    let reloadedFor = null;
+    try { reloadedFor = sessionStorage.getItem('uvoz:reloaded-for'); } catch { /* sem sessionStorage */ }
+    if (reloadedFor === serverVersion) return; // já recarregou para esta versão: evita recarregar em laço
+    const busy = () => !!(state.call || state.rec || savingRecordings || sendingMessage || stagedAttachments.length
+      || document.querySelector('dialog[open]'));
+    if (state.call) toast('Saiu uma versão nova do UVoz. A página recarrega sozinha quando você sair da chamada.');
+    updateTimer = setInterval(() => {
+      if (busy()) return;
+      clearInterval(updateTimer);
+      try { sessionStorage.setItem('uvoz:reloaded-for', serverVersion); } catch { /* sem sessionStorage */ }
+      location.reload();
+    }, 1000);
   }
 
   function onUserUpdated(user) {
@@ -898,6 +926,7 @@
         },
         el('span', { class: 'channel-icon' }, svg(ICONS.speaker)),
         el('span', { class: 'channel-name' }, c.name),
+        state.recordings.has(c.id) ? el('span', { class: 'badge-rec', title: 'Esta sala está sendo gravada' }, 'REC') : null,
         members.length ? el('span', { class: 'channel-count' }, members.length) : null,
         deleteButton(c)),
         members.length ? el('ul', { class: 'voice-members' }, members.map((v) => {
@@ -1303,6 +1332,7 @@
     const av = $('#header-avatar');
     av.hidden = true;
     icon.hidden = false;
+    $('#room-recordings').hidden = true;
     const conversation = v.type === 'support' ? state.support.get(v.id) : null;
     const statusButton = $('#support-status');
     const isLead = conversation?.inbox === 'leads';
@@ -1337,6 +1367,7 @@
     } else {
       const c = channelById(v.id);
       icon.replaceChildren(v.type === 'voice' ? svg(ICONS.speaker) : '#');
+      $('#room-recordings').hidden = v.type !== 'voice';
       $('#header-title').textContent = c?.name || '';
       $('#header-topic').textContent = v.type === 'voice' ? 'Sala de voz e vídeo' : (c?.topic || '');
     }
@@ -2364,6 +2395,8 @@
       $('#voice-panel-room').textContent = channelById(channelId)?.name || '';
       $('#panel-mic').disabled = false;
       openView({ type: 'voice', id: channelId });
+      const recording = state.recordings.get(channelId);
+      if (recording) toast(`Esta chamada está sendo gravada por ${recording.userId === state.me.id ? 'você' : userName(recording.userId)}.`);
 
       if (early === undefined) { // permissão ainda pendente: entra ouvindo e liga o microfone quando vier
         const track = await micP;
@@ -2416,12 +2449,14 @@
       call.session.reconnect({ myId: state.socket.id, iceServers: res.iceServers || state.iceServers });
       connectToPeers(call, res.peers);
       publishMedia();
+      if (state.rec && state.rec.channelId === call.channelId) resumeRecording(state.rec);
       toast('Chamada reconectada.');
     });
   }
 
   function leaveCall({ silent = false } = {}) {
     if (!state.call) return;
+    if (state.rec) stopRecording(state.rec);
     clearTimeout(state.call.rejoinTimer);
     state.call.session.close();
     state.call = null;
@@ -2467,6 +2502,7 @@
       ? 'Supressão de ruído com IA não é suportada neste navegador'
       : `Supressão de ruído com IA: ${noiseOn ? 'ligada' : 'desligada'} (Ctrl+B)`;
     $('#ctl-screen').querySelector('span').textContent = media.screen ? 'Parar' : 'Tela';
+    updateRecordingUI();
   }
 
   async function toggleMic() {
@@ -2540,6 +2576,7 @@
   $('#ctl-noise').addEventListener('click', toggleNoise);
   $('#ctl-cam').addEventListener('click', toggleCam);
   $('#ctl-screen').addEventListener('click', toggleScreen);
+  $('#ctl-rec').addEventListener('click', toggleRecording);
   $('#ctl-leave').addEventListener('click', () => leaveCall());
   $('#voice-panel-leave').addEventListener('click', () => leaveCall());
   $('#voice-panel-room').addEventListener('click', () => state.call && openView({ type: 'voice', id: state.call.channelId }));
@@ -2553,10 +2590,448 @@
 
   function onSpeakingChange(socketId, speaking) {
     if (speaking) state.speaking.add(socketId); else state.speaking.delete(socketId);
+    recordSpeech(socketId, speaking);
     const tile = tiles.get(`${socketId === state.socket?.id ? 'me' : socketId}:cam`);
     if (tile) tile.root.classList.toggle('speaking', speaking);
     document.querySelectorAll(`.voice-member[data-sid="${CSS.escape(socketId)}"]`)
       .forEach((n) => n.classList.toggle('speaking', speaking));
+  }
+
+  // -------------------------------------------------------------------------
+  // Gravação das chamadas (para mandar para a IA depois)
+  // -------------------------------------------------------------------------
+  // Quem clica em Gravar mistura o áudio da sala no próprio navegador e envia um pedaço a cada 10 s (uma queda
+  // perde só o último pedaço). Todos na sala veem o aviso e qualquer um pode parar. Junto do áudio vai a linha
+  // do tempo de quem falou, vinda do detector de fala, para a IA saber de quem é cada voz.
+  const RECORDING_EXT = { 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a' };
+  const CHUNK_RETRY_DELAYS = [1, 2, 4, 8, 15, 15, 15, 15, 15, 15].map((s) => s * 1000); // ~2 min, cobre um deploy
+  const MAX_SPEECH_SEGMENTS = 20000;
+  let savingRecordings = 0; // gravações paradas ainda enviando o fim (a atualização automática espera)
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const pad2 = (n) => String(n).padStart(2, '0');
+
+  function fmtClock(ms, withHours = false) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const h = Math.floor(total / 3600);
+    const rest = `${pad2(Math.floor((total % 3600) / 60))}:${pad2(total % 60)}`;
+    return h || withHours ? `${pad2(h)}:${rest}` : rest;
+  }
+  const fmtSize = (bytes) => (bytes < 1048576
+    ? `${Math.max(1, Math.round(bytes / 1024))} KB` : `${(bytes / 1048576).toFixed(1).replace('.', ',')} MB`);
+  const fmtMinutes = (m) => (m % 60 ? `${m} minutos` : m === 60 ? '1 hora' : `${m / 60} horas`);
+
+  /** Faixas que entram na gravação: meu microfone, o som da minha tela e o áudio de todos na sala. */
+  function recordingTracks() {
+    const s = state.call?.session;
+    if (!s) return [];
+    const tracks = [];
+    if (s.micTrack) tracks.push(s.micTrack);
+    if (s.screen) tracks.push(...s.screen.getAudioTracks());
+    for (const [peerId, peer] of s.peers) {
+      if (state.voice.get(peerId)?.channelId !== state.call.channelId) continue;
+      for (const stream of peer.streams.values()) tracks.push(...stream.getAudioTracks());
+    }
+    return tracks;
+  }
+
+  function syncRecording() {
+    const rec = state.rec;
+    if (rec?.recorder && !rec.stopping && state.call?.channelId === rec.channelId) rec.recorder.sync(recordingTracks());
+  }
+
+  function toggleRecording() {
+    const call = state.call;
+    if (!call) return;
+    if (state.rec) {
+      if (state.rec.channelId === call.channelId) stopRecording(state.rec);
+      return;
+    }
+    const active = state.recordings.get(call.channelId);
+    if (active) {
+      if (!confirm(`${userName(active.userId)} está gravando esta chamada. Parar a gravação?`)) return;
+      state.socket.emit('recording:stop', { channelId: call.channelId }, (res) => res?.error && toast(res.error, 'error'));
+      return;
+    }
+    startRecording();
+  }
+
+  function startRecording() {
+    const call = state.call;
+    const { CallRecorder } = window.UVozRTC;
+    if (!CallRecorder.supported()) return toast('Este navegador não consegue gravar a chamada. Use o Chrome ou o Edge atualizados.', 'error');
+    if (call.rejoining) return toast('Espere a chamada reconectar para gravar.', 'error');
+    const rec = {
+      id: null, channelId: call.channelId, token: state.token, recorder: null, seq: 0, queue: Promise.resolve(),
+      startedAt: 0, speech: [], open: new Map(), starting: true, stopping: false, failed: false,
+    };
+    state.rec = rec;
+    updateRecordingUI();
+    state.socket.timeout(10000).emit('recording:start', { channelId: call.channelId, mimeType: CallRecorder.mimeType() }, (err, res) => {
+      rec.starting = false;
+      if (state.rec !== rec) { // cancelada (saiu da sala) enquanto o servidor respondia
+        if (res?.recording) {
+          state.socket.emit('recording:stop', { channelId: rec.channelId });
+          rec.id = res.recording.id;
+          finishOnServer(rec, 0); // sem nenhum pedaço, o servidor descarta
+        }
+        return;
+      }
+      const error = err ? 'Não foi possível começar a gravação. Verifique sua conexão.' : res?.error;
+      if (error) {
+        // Sem resposta, o servidor pode ter começado mesmo assim: desfaz (só se a gravação for minha).
+        if (err) state.socket.emit('recording:stop', { channelId: rec.channelId, onlyMine: true });
+        state.rec = null;
+        updateRecordingUI();
+        return toast(error, 'error');
+      }
+      rec.id = res.recording.id;
+      state.recordings.set(rec.channelId, res.recording);
+      rec.recorder = new CallRecorder({
+        onData: (blob) => queueChunk(rec, blob),
+        onError: (e) => {
+          console.error('[uvoz] erro no gravador:', e);
+          stopRecording(rec, 'O gravador do navegador falhou e a gravação foi encerrada.');
+        },
+      });
+      try {
+        rec.recorder.start(recordingTracks());
+      } catch (e) {
+        console.error('[uvoz] erro iniciando o gravador:', e);
+        rec.startedAt = Date.now();
+        return stopRecording(rec, 'Não foi possível iniciar o gravador deste navegador.');
+      }
+      rec.startedAt = Date.now();
+      for (const sid of state.speaking) recordSpeech(sid, true); // quem já está falando entra a partir do zero
+      rec.limitTimer = setTimeout(() => stopRecording(rec, `A gravação chegou ao limite de ${fmtMinutes(res.maxMinutes)} e foi encerrada.`, 'info'),
+        res.maxMinutes * 60_000);
+      playTone('record');
+      toast('Gravando a chamada. Todos na sala veem o aviso de gravação.');
+      updateRecordingUI();
+      renderVoiceChannels();
+    });
+  }
+
+  function queueChunk(rec, blob) {
+    const seq = rec.seq++;
+    rec.queue = rec.queue.then(async () => {
+      if (rec.failed) return;
+      try {
+        await uploadChunk(rec, seq, blob);
+      } catch (err) {
+        rec.failed = true;
+        console.error('[uvoz] erro enviando a gravação:', err);
+        stopRecording(rec, `A gravação foi interrompida: ${err.message}`);
+      }
+    });
+  }
+
+  /** Envia um pedaço; em queda de rede ou deploy tenta de novo por uns 2 minutos, sempre na ordem. */
+  async function uploadChunk(rec, seq, blob) {
+    for (let attempt = 0; ; attempt++) {
+      let response = null;
+      try {
+        response = await fetch(`/api/recordings/${encodeURIComponent(rec.id)}/chunks/${seq}`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${rec.token}`, 'Content-Type': 'application/octet-stream' },
+          body: blob,
+        });
+      } catch { /* sem rede: tenta de novo */ }
+      if (response?.ok) return;
+      const body = response ? await response.json().catch(() => ({})) : {};
+      const retry = !response || response.status >= 500 || body.retry;
+      if (!retry || attempt >= CHUNK_RETRY_DELAYS.length) throw new Error(body.error || 'não foi possível enviar o áudio ao servidor.');
+      await sleep(CHUNK_RETRY_DELAYS[attempt]);
+    }
+  }
+
+  /** Avisa o servidor do fim. Devolve 'saved', 'empty' (nada foi gravado) ou 'failed'. */
+  async function finishOnServer(rec, durationMs) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      try {
+        const response = await fetch(`/api/recordings/${encodeURIComponent(rec.id)}/finish`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${rec.token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ durationMs, speech: rec.speech }),
+        });
+        if (response.ok) return (await response.json()).recording ? 'saved' : 'empty';
+        if (response.status < 500) return 'failed';
+      } catch { /* sem rede: tenta de novo */ }
+      await sleep(2000 * (attempt + 1));
+    }
+    return 'failed';
+  }
+
+  async function stopRecording(rec, message = null, type = 'error') {
+    if (!rec || rec.stopping) return;
+    rec.stopping = true;
+    clearTimeout(rec.limitTimer);
+    if (state.rec === rec) state.rec = null;
+    if (rec.id && state.recordings.get(rec.channelId)?.id === rec.id) state.recordings.delete(rec.channelId);
+    updateRecordingUI();
+    renderVoiceChannels();
+    if (message) toast(message, type);
+    if (!rec.recorder) return; // ainda não tinha começado
+    // Tira o aviso da sala na hora; o servidor ainda aceita os pedaços que faltam por alguns segundos.
+    if (state.socket?.connected) state.socket.emit('recording:stop', { channelId: rec.channelId });
+    const durationMs = Date.now() - rec.startedAt;
+    for (const seg of rec.open.values()) if (rec.speech.length < MAX_SPEECH_SEGMENTS) rec.speech.push([seg.userId, seg.start, durationMs]);
+    rec.open.clear();
+    savingRecordings++;
+    let result;
+    try {
+      await rec.recorder.stop(); // o último pedaço entra na fila antes de terminar
+      await rec.queue;
+      if (!message) toast('Salvando a gravação…');
+      result = await finishOnServer(rec, durationMs);
+    } finally {
+      savingRecordings--;
+    }
+    if (result === 'saved') {
+      toast(rec.failed ? 'Parte da gravação foi salva. Veja em "Gravações", no topo da sala.' : 'Gravação salva. Veja em "Gravações", no topo da sala.');
+    } else if (result === 'empty') {
+      toast('A gravação ficou vazia e foi descartada.', 'error');
+    } else {
+      toast('Não foi possível concluir a gravação. O que já foi enviado aparece em "Gravações" em alguns minutos.', 'error');
+    }
+    if (recordingsDialog.open) loadRecordings();
+  }
+
+  /** Depois de uma queda: o servidor volta a mostrar o aviso e a aceitar os pedaços desta gravação. */
+  function resumeRecording(rec) {
+    state.socket.emit('recording:resume', { id: rec.id }, (res) => {
+      if (state.rec !== rec) return;
+      if (res?.error) return stopRecording(rec, `A gravação foi encerrada: ${res.error}`);
+      state.recordings.set(rec.channelId, res.recording);
+      updateRecordingUI();
+      renderVoiceChannels();
+    });
+  }
+
+  /** Linha do tempo de quem falou, em ms desde o início da gravação: [[userId, início, fim], …]. */
+  function recordSpeech(socketId, speaking) {
+    const rec = state.rec;
+    if (!rec?.startedAt || rec.stopping) return;
+    const t = Date.now() - rec.startedAt;
+    if (speaking) {
+      const userId = socketId === state.socket?.id ? state.me.id : state.voice.get(socketId)?.userId;
+      if (userId && !rec.open.has(socketId)) rec.open.set(socketId, { userId, start: t });
+      return;
+    }
+    const seg = rec.open.get(socketId);
+    if (!seg) return;
+    rec.open.delete(socketId);
+    if (t > seg.start && rec.speech.length < MAX_SPEECH_SEGMENTS) rec.speech.push([seg.userId, seg.start, t]);
+  }
+
+  function onRecordingState({ channelId, recording }) {
+    const before = state.recordings.get(channelId);
+    if (recording) state.recordings.set(channelId, recording);
+    else state.recordings.delete(channelId);
+    const inRoom = state.call?.channelId === channelId;
+    const mine = (r) => !!r && (state.rec?.id === r.id || r.userId === state.me.id);
+    if (inRoom && recording && !before && !mine(recording)) {
+      playTone('record');
+      toast(`${userName(recording.userId)} começou a gravar esta chamada.`);
+    }
+    if (inRoom && !recording && before && !mine(before)) toast('A gravação desta chamada foi encerrada.');
+    renderVoiceChannels();
+    updateRecordingUI();
+    if (!recording && recordingsDialog.open) setTimeout(loadRecordings, 2000);
+  }
+
+  let recTicker = null;
+  function updateRecordingUI() {
+    const call = state.call;
+    const { CallRecorder } = window.UVozRTC;
+    const btn = $('#ctl-rec');
+    const mine = state.rec && state.rec.channelId === call?.channelId ? state.rec : null;
+    const active = call ? state.recordings.get(call.channelId) : null;
+    const since = mine ? mine.startedAt : active?.startedAt;
+    const elapsed = since ? fmtClock(Date.now() - since) : '';
+    btn.classList.toggle('rec', !!(mine || active));
+    btn.setAttribute('aria-pressed', String(!!(mine || active)));
+    btn.disabled = !call || !!mine?.starting || (!mine && !active && !CallRecorder.supported());
+    btn.querySelector('span').textContent = mine ? (mine.starting ? 'Iniciando…' : elapsed) : active ? 'Gravando' : 'Gravar';
+    btn.title = mine ? 'Parar a gravação'
+      : active ? `${userName(active.userId)} está gravando. Clique para parar.`
+        : CallRecorder.supported() ? 'Gravar o áudio da chamada para mandar para a IA depois' : 'Este navegador não consegue gravar a chamada';
+    const banner = $('#stage-rec');
+    const show = !!since;
+    banner.hidden = !show;
+    if (show) {
+      const by = (mine || active.userId === state.me.id) ? 'você' : userName(active.userId);
+      banner.textContent = `Gravando ${elapsed} · por ${by}`;
+    }
+    const tick = !!(call && since);
+    if (tick && !recTicker) recTicker = setInterval(updateRecordingUI, 1000);
+    if (!tick && recTicker) { clearInterval(recTicker); recTicker = null; }
+  }
+
+  // ----- Lista de gravações ----------------------------------------------------
+  const recordingsDialog = $('#recordings-dialog');
+  const recordingBlobs = new Map(); // id -> Promise<Blob> (baixado uma vez por abertura da lista)
+  const recordingPlayers = new Map(); // id -> { audio, url } (mantidos ao redesenhar, para não parar o áudio)
+  let recordingsSeq = 0;
+
+  $('#room-recordings').addEventListener('click', () => {
+    $('#recordings-list').replaceChildren(el('li', { class: 'muted recordings-empty' }, 'Carregando…'));
+    loadRecordings();
+    recordingsDialog.showModal();
+  });
+  recordingsDialog.addEventListener('close', () => {
+    for (const { audio, url } of recordingPlayers.values()) { audio.pause(); URL.revokeObjectURL(url); }
+    recordingPlayers.clear();
+    recordingBlobs.clear();
+    $('#recordings-list').replaceChildren();
+  });
+
+  function loadRecordings() {
+    const seq = ++recordingsSeq;
+    state.socket.emit('recording:list', {}, (res) => {
+      if (seq !== recordingsSeq || !recordingsDialog.open) return;
+      if (res?.error) return toast(res.error, 'error');
+      $('#recordings-hint').textContent = 'Aqui ficam as gravações das chamadas em que você estava'
+        + (res.retentionDays ? `, por ${res.retentionDays} dias` : '')
+        + '. Para mandar para a IA, baixe o áudio e o arquivo "Quem falou".';
+      const list = $('#recordings-list');
+      if (!res.recordings.length) {
+        return list.replaceChildren(el('li', { class: 'muted recordings-empty' }, 'Nenhuma gravação ainda. Numa sala, clique em "Gravar".'));
+      }
+      list.replaceChildren(...res.recordings.map(recordingItem));
+    });
+  }
+
+  function recordingItem(r) {
+    const ready = r.status === 'ready';
+    const others = r.participants.filter((id) => id !== r.startedBy).map(userName);
+    const meta = [
+      ready ? fmtClock(r.durationMs || 0) : 'gravando agora…',
+      ready ? fmtSize(r.sizeBytes) : null,
+      r.startedBy ? `gravada por ${r.startedBy === state.me.id ? 'você' : userName(r.startedBy)}` : null,
+      others.length ? `com ${others.join(', ')}` : null,
+    ].filter(Boolean).join(' · ');
+    const button = (label, onclick, extra = {}) => el('button', { type: 'button', class: 'btn', onclick, ...extra }, label);
+    const actions = ready ? [
+      button('Ouvir', (e) => playRecording(r, e.currentTarget)),
+      button('Baixar áudio', (e) => downloadRecording(r, e.currentTarget), { class: 'btn btn-primary' }),
+      r.hasSpeech ? button('Quem falou (.txt)', (e) => downloadSpeech(r, e.currentTarget),
+        { title: 'Texto com quem falou em cada trecho: envie junto do áudio para a IA saber de quem é cada voz' }) : null,
+      r.startedBy === state.me.id ? el('button', {
+        type: 'button', class: 'icon-btn danger', title: 'Excluir gravação', 'aria-label': 'Excluir gravação',
+        onclick: () => deleteRecording(r),
+      }, svg(ICONS.trash)) : null,
+    ] : [];
+    return el('li', { class: 'recording-item' },
+      el('div', { class: 'recording-head' }, el('strong', {}, r.channelName), el('span', { class: 'muted' }, fmtTime(r.startedAt))),
+      el('div', { class: 'recording-meta muted' }, meta),
+      actions.length ? el('div', { class: 'recording-actions' }, actions) : null,
+      recordingPlayers.get(r.id)?.audio || null);
+  }
+
+  function recordingBlob(r) {
+    let request = recordingBlobs.get(r.id);
+    if (!request) {
+      request = fetch(`/api/recordings/${encodeURIComponent(r.id)}/file`, { headers: { Authorization: `Bearer ${state.token}` } })
+        .then(async (response) => {
+          if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Não foi possível baixar a gravação.');
+          return response.blob();
+        });
+      request.catch(() => recordingBlobs.delete(r.id));
+      recordingBlobs.set(r.id, request);
+    }
+    return request;
+  }
+
+  async function busy(button, label, fn) {
+    const original = button.textContent;
+    button.disabled = true;
+    button.textContent = label;
+    try { await fn(); } catch (err) { toast(err.message, 'error'); } finally {
+      button.disabled = false;
+      button.textContent = original;
+    }
+  }
+
+  function saveFile(blob, name) {
+    const url = URL.createObjectURL(blob);
+    const link = el('a', { href: url, download: name });
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  }
+
+  function recordingFileName(r) {
+    const d = new Date(r.startedAt);
+    const room = normalize(r.channelName).replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'sala';
+    return `gravacao-${room}-${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}-${pad2(d.getHours())}h${pad2(d.getMinutes())}`;
+  }
+
+  function playRecording(r, button) {
+    const existing = recordingPlayers.get(r.id);
+    if (existing) { existing.audio.play().catch(() => {}); return; }
+    busy(button, 'Carregando…', async () => {
+      const blob = await recordingBlob(r);
+      if (!recordingsDialog.open || recordingPlayers.has(r.id)) return;
+      const url = URL.createObjectURL(blob);
+      const audio = el('audio', { controls: true, preload: 'metadata', src: url });
+      recordingPlayers.set(r.id, { audio, url });
+      button.closest('.recording-item')?.append(audio);
+      audio.play().catch(() => {});
+    });
+  }
+
+  function downloadRecording(r, button) {
+    busy(button, 'Baixando…', async () => {
+      saveFile(await recordingBlob(r), `${recordingFileName(r)}.${RECORDING_EXT[r.mimeType] || 'webm'}`);
+    });
+  }
+
+  function downloadSpeech(r, button) {
+    busy(button, 'Gerando…', () => new Promise((resolve, reject) => {
+      state.socket.timeout(15000).emit('recording:speech', { id: r.id }, (err, res) => {
+        if (err || res?.error) return reject(new Error(res?.error || 'Não foi possível gerar o arquivo.'));
+        saveFile(new Blob([speechText(r, res.speech)], { type: 'text/plain;charset=utf-8' }), `${recordingFileName(r)}-quem-falou.txt`);
+        resolve();
+      });
+    }));
+  }
+
+  /** Texto para mandar junto do áudio: quem estava na chamada e quem falou em cada trecho. */
+  function speechText(r, segments) {
+    // Junta falas seguidas da mesma pessoa com pausas curtas e descarta ruídos muito curtos (tosse, clique).
+    const merged = [];
+    for (const [userId, start, end] of [...segments].sort((a, b) => a[1] - b[1])) {
+      const last = merged[merged.length - 1];
+      if (last && last[0] === userId && start - last[2] <= 1500) last[2] = Math.max(last[2], end);
+      else merged.push([userId, start, end]);
+    }
+    const lines = [
+      `Gravação da sala "${r.channelName}"`,
+      `Início: ${FULL_FMT.format(r.startedAt)}`,
+      `Duração: ${fmtClock(r.durationMs || 0, true)}`,
+      r.startedBy ? `Gravada por: ${userName(r.startedBy)}` : null,
+      `Participantes: ${r.participants.map(userName).join(', ')}`,
+      '',
+      'Quem falou em cada trecho (tempo contado a partir do início do áudio):',
+      ...merged.filter(([, start, end]) => end - start >= 500)
+        .map(([userId, start, end]) => `${fmtClock(start, true)} – ${fmtClock(end, true)}  ${userName(userId)}`),
+      '',
+      'Os trechos vêm da detecção de voz da chamada e podem variar em um ou dois segundos.',
+      'Envie este arquivo junto com o áudio para a IA identificar quem disse o quê.',
+    ];
+    return `${lines.filter((l) => l !== null).join('\n')}\n`;
+  }
+
+  function deleteRecording(r) {
+    if (!confirm(`Excluir a gravação de "${r.channelName}" (${fmtTime(r.startedAt)})? Ela some para todos que participaram.`)) return;
+    state.socket.emit('recording:delete', { id: r.id }, (res) => {
+      if (res?.error) return toast(res.error, 'error');
+      const player = recordingPlayers.get(r.id);
+      if (player) { player.audio.pause(); URL.revokeObjectURL(player.url); recordingPlayers.delete(r.id); }
+      toast('Gravação excluída.');
+      loadRecordings();
+    });
   }
 
   // ----- Palco (grade de vídeos) ---------------------------------------------
@@ -2696,6 +3171,7 @@
       if (root === ref) ref = ref.nextElementSibling;
       else grid.insertBefore(root, ref);
     }
+    syncRecording();
     updateControls();
   }
 
@@ -2765,7 +3241,7 @@
       clearTimeout(toneIdle); // libera o dispositivo de áudio quando não há som tocando
       const idleDelay = Math.max(1500, notificationBusyUntil - performance.now() + 500);
       toneIdle = setTimeout(() => toneCtx.suspend().catch(() => {}), idleDelay);
-      const notes = { join: [523, 784], leave: [784, 523], mute: [440], unmute: [660], notify: [880, 1175] }[kind] || [600];
+      const notes = { join: [523, 784], leave: [784, 523], mute: [440], unmute: [660], notify: [880, 1175], record: [880, 660, 880] }[kind] || [600];
       let t = toneCtx.currentTime;
       for (const f of notes) {
         const o = toneCtx.createOscillator();

@@ -8,6 +8,7 @@
  *   aplicações caem na seção "Atendimento" e visitantes do site, na seção "Leads". A fila aparece para toda a
  *   equipe; o conteúdo, só para quem atende cada uma.
  * - Áudio, vídeo e tela trafegam P2P entre os navegadores (com TURN quando preciso).
+ * - Gravações das salas: o navegador de quem grava mistura o áudio e envia em pedaços (/api/recordings/*).
  */
 const fs = require('fs');
 const path = require('path');
@@ -23,6 +24,7 @@ const { createPool, migrate } = require('./lib/db');
 const { Store, scopeKey, ATTACHMENT_RETENTION_MS } = require('./lib/store');
 const auth = require('./lib/auth');
 const { SupportStore, parseLead, parseHours, isOpen, contactFileType } = require('./lib/support');
+const { RecordingStore, recordingMimeType, sanitizeSpeech, EXTENSIONS: RECORDING_EXTENSIONS, UUID_RE } = require('./lib/recordings');
 
 // ---------------------------------------------------------------------------
 // Configuração
@@ -77,6 +79,22 @@ const LEADS_HOURS = process.env.LEADS_HOURS == null
 const LEADS_TEAM_NAME = sanitizeText(process.env.LEADS_TEAM_NAME, 40) || 'Equipe Unicopag';
 const MAX_LEAD_MESSAGE_LENGTH = 2000;
 
+// Gravações das salas de voz (lib/recordings.js). Retenção 0 = guardar até alguém excluir.
+const RECORDING_RETENTION_DAYS = (() => {
+  const raw = process.env.RECORDING_RETENTION_DAYS;
+  const days = raw == null || raw === '' ? 30 : Number(raw);
+  return Number.isFinite(days) && days > 0 ? days : 0;
+})();
+const RECORDING_MAX_MINUTES = Number(process.env.RECORDING_MAX_MINUTES) > 0 ? Number(process.env.RECORDING_MAX_MINUTES) : 240;
+const RECORDING_MAX_BYTES = 400 * 1024 * 1024;
+const RECORDING_CHUNK_LIMIT = 4 * 1024 * 1024;
+const RECORDING_GRACE_MS = 45 * 1000; // depois de parar (ou de uma queda), para os últimos pedaços chegarem
+const RECORDING_STALE_MS = 3 * 60 * 1000; // sem pedaços novos há esse tempo: o navegador fechou; encerra
+// A partir desta versão o app.js mostra o aviso de gravação; abas mais antigas recebem um aviso para recarregar.
+const RECORDING_CLIENT_VERSION = 6;
+const LEGACY_RELOAD_MESSAGE = 'O UVoz foi atualizado (agora dá para gravar as chamadas). Recarregue a página com Ctrl+R; '
+  + 'no app do Windows, clique em Sair no ícone da bandeja e abra de novo.';
+
 function parseIceServers() {
   const fallback = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
   if (!process.env.ICE_SERVERS) return fallback;
@@ -118,10 +136,13 @@ function slugify(name) {
 // ---------------------------------------------------------------------------
 const pool = createPool();
 const store = new Store(pool);
+const recordings = new RecordingStore(pool);
 
 const app = express();
 app.disable('x-powered-by');
-app.use(express.json({ limit: '20kb' }));
+// A finalização de uma gravação traz a linha do tempo de quem falou, maior que 20 kB: tem parser próprio.
+const smallJson = express.json({ limit: '20kb' });
+app.use((req, res, next) => (req.path.startsWith('/api/recordings/') ? next() : smallJson(req, res, next)));
 
 // ----- Arquivos estáticos ----------------------------------------------------
 // O index.html é sempre revalidado e aponta para os arquivos com "?v=<hash do conteúdo>";
@@ -129,7 +150,7 @@ app.use(express.json({ limit: '20kb' }));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const VERSIONED = ['styles.css', 'rtc.js', 'app.js', 'sounds/message-notification.mp3'];
 const SIO_VERSION = require('socket.io/package.json').version;
-const assets = { stamp: '', html: '', hash: {} };
+const assets = { stamp: '', html: '', hash: {}, version: '' };
 
 function loadAssets() {
   const files = ['index.html', ...VERSIONED].map((f) => path.join(PUBLIC_DIR, f));
@@ -143,7 +164,10 @@ function loadAssets() {
     html = html.replace(new RegExp(`(["'])/${f.replace('.', '\\.')}\\1`), (_m, q) => { replaced++; return `${q}/${f}?v=${hash}${q}`; });
   }
   html = html.replace('%SIO_VERSION%', () => { replaced++; return SIO_VERSION; });
-  if (replaced !== VERSIONED.length + 1) console.warn('[uvoz] index.html: nem todas as referências de arquivos foram versionadas');
+  // Versão do app (página + arquivos): vai na página e no "init"; quando muda, as abas abertas recarregam sozinhas.
+  assets.version = crypto.createHash('sha1').update(html).digest('hex').slice(0, 12);
+  html = html.replace('%APP_VERSION%', () => { replaced++; return assets.version; });
+  if (replaced !== VERSIONED.length + 2) console.warn('[uvoz] index.html: nem todas as referências de arquivos foram versionadas');
   assets.stamp = stamp;
   assets.html = html;
   return assets;
@@ -186,6 +210,11 @@ const io = new Server(server, { maxHttpBufferSize: 1e6, serveClient: false });
 const voiceStates = new Map();
 /** userId -> Set(socketId) */
 const userSockets = new Map();
+
+/** Gravação em andamento por sala: channelId -> { id, channelId, userId, socketId, startedAt } */
+const activeRecordings = new Map();
+/** Gravações recém-paradas que ainda aceitam os últimos pedaços: recordingId -> prazo */
+const closingRecordings = new Map();
 
 const isOnline = (userId) => (userSockets.get(userId)?.size || 0) > 0;
 const emptyMedia = () => ({ mic: false, cam: false, screen: false, cameraStreamId: null, screenStreamId: null });
@@ -599,6 +628,128 @@ app.get('/api/attachments/:id', asyncRoute(async (req, res) => {
 }));
 
 // ---------------------------------------------------------------------------
+// Gravações das salas de voz
+// ---------------------------------------------------------------------------
+// O navegador de quem grava mistura o áudio da chamada e envia um pedaço a cada poucos segundos; ao parar,
+// avisa o fim com a duração e a linha do tempo de quem falou. Só quem estava na sala ouve e baixa.
+const publicRecording = (r) => ({ id: r.id, channelId: r.channelId, userId: r.userId, startedAt: r.startedAt });
+const usersInRoom = (channelId) =>
+  [...new Set([...voiceStates.values()].filter((v) => v.channelId === channelId).map((v) => v.userId))];
+
+function broadcastRecording(channelId) {
+  const active = activeRecordings.get(channelId);
+  io.emit('recording:state', { channelId, recording: active ? publicRecording(active) : null });
+}
+
+/** Tira o aviso de gravação da sala; os pedaços que faltam ainda são aceitos por alguns segundos. */
+function endActiveRecording(channelId) {
+  const active = activeRecordings.get(channelId);
+  if (!active) return null;
+  activeRecordings.delete(channelId);
+  closingRecordings.set(active.id, Date.now() + RECORDING_GRACE_MS);
+  broadcastRecording(channelId);
+  return active;
+}
+
+function recordingAcceptsChunks(id, userId) {
+  for (const active of activeRecordings.values()) if (active.id === id) return active.userId === userId;
+  return (closingRecordings.get(id) || 0) > Date.now();
+}
+
+/** Abas com um app.js anterior ao aviso de gravação: pede para recarregarem (o "fatal" vira um aviso na tela). */
+function warnLegacyRecordingClients(channelId) {
+  for (const v of voiceStates.values()) {
+    if (v.channelId !== channelId) continue;
+    const s = io.sockets.sockets.get(v.socketId);
+    if (s && !(s.data.client >= RECORDING_CLIENT_VERSION)) {
+      s.emit('fatal', { error: 'Esta chamada está sendo gravada. Recarregue a página (Ctrl+R) para ver o aviso de gravação.' });
+    }
+  }
+}
+
+async function finishRecording(rec, durationMs, speech) {
+  if (rec.channel_id && activeRecordings.get(rec.channel_id)?.id === rec.id) endActiveRecording(rec.channel_id);
+  closingRecordings.delete(rec.id);
+  const elapsed = Math.max(0, Date.now() - Number(rec.started_at));
+  let duration = Number(durationMs);
+  if (!Number.isFinite(duration) || duration <= 0) duration = Number(rec.updated_at) - Number(rec.started_at);
+  duration = Math.round(Math.min(Math.max(duration, 0), elapsed + 5000));
+  const participants = new Set(await recordings.participantIds(rec.id));
+  return recordings.finish(rec.id, { durationMs: duration, speech: sanitizeSpeech(speech, duration, participants) });
+}
+
+function recordingFileName(rec) {
+  const d = new Date(Number(rec.started_at));
+  const pad = (n) => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}h${pad(d.getMinutes())}`;
+  return `gravacao-${slugify(rec.channel_name) || 'sala'}-${stamp}.${RECORDING_EXTENSIONS[rec.mime_type] || 'webm'}`;
+}
+
+async function requireUser(req, res) {
+  const userId = await auth.userIdFromToken(pool, bearer(req));
+  if (!userId || !store.users.has(userId)) {
+    res.status(401).json({ error: 'Sessão inválida.' });
+    return null;
+  }
+  return userId;
+}
+
+app.post('/api/recordings/:id/chunks/:seq', express.raw({ type: 'application/octet-stream', limit: RECORDING_CHUNK_LIMIT }), asyncRoute(async (req, res) => {
+  const userId = await requireUser(req, res);
+  if (!userId) return;
+  const { id } = req.params;
+  const seq = Number(req.params.seq);
+  if (!UUID_RE.test(id) || !Number.isSafeInteger(seq) || seq < 0) return res.status(404).json({ error: 'Gravação não encontrada.' });
+  if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).json({ error: 'Pedaço de áudio vazio.' });
+  // Só com o aviso de gravação na sala (ou logo depois de parar). Numa queda, o navegador tenta de novo
+  // até reconectar e retomar a gravação.
+  if (!recordingAcceptsChunks(id, userId)) return res.status(409).json({ error: 'A gravação não está ativa.', retry: true });
+  const result = await recordings.appendChunk(id, userId, seq, req.body, RECORDING_MAX_BYTES);
+  if (!result.ok) return res.status(result.status).json({ error: result.error });
+  res.json({ ok: true });
+}));
+
+app.post('/api/recordings/:id/finish', express.json({ limit: '2mb' }), asyncRoute(async (req, res) => {
+  const userId = await requireUser(req, res);
+  if (!userId) return;
+  const rec = await recordings.get(req.params.id);
+  if (!rec || Number(rec.started_by) !== userId) return res.status(404).json({ error: 'Gravação não encontrada.' });
+  res.json({ recording: await finishRecording(rec, req.body?.durationMs, req.body?.speech) });
+}));
+
+app.get('/api/recordings/:id/file', asyncRoute(async (req, res) => {
+  const userId = await requireUser(req, res);
+  if (!userId) return;
+  const rec = await recordings.get(req.params.id);
+  if (!rec || !(await recordings.isParticipant(rec.id, userId))) return res.status(404).json({ error: 'Gravação não encontrada.' });
+  if (rec.status !== 'ready') return res.status(409).json({ error: 'A gravação ainda não terminou.' });
+  res.attachment(recordingFileName(rec));
+  res.set({
+    'Content-Type': rec.mime_type,
+    'Content-Length': String(rec.size_bytes),
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'private, no-store',
+  });
+  let closed = false;
+  res.on('close', () => { closed = true; });
+  try {
+    await recordings.eachChunk(rec.id, (data) => {
+      if (closed) return false;
+      if (res.write(data)) return true;
+      return new Promise((resolve) => {
+        const done = () => { res.off('drain', done); res.off('close', done); resolve(!closed); };
+        res.on('drain', done);
+        res.on('close', done);
+      });
+    });
+    res.end();
+  } catch (err) {
+    console.error('[uvoz] erro enviando gravação:', err);
+    res.destroy(err);
+  }
+}));
+
+// ---------------------------------------------------------------------------
 // Socket.io
 // ---------------------------------------------------------------------------
 io.use(async (socket, next) => {
@@ -606,6 +757,7 @@ io.use(async (socket, next) => {
     const userId = await auth.userIdFromToken(pool, socket.handshake.auth?.token);
     if (!userId || !store.users.has(userId)) return next(new Error('SESSAO_INVALIDA'));
     socket.data.userId = userId;
+    socket.data.client = Number(socket.handshake.auth?.client) || 0;
     next();
   } catch (err) {
     console.error('[uvoz] erro na autenticação do socket:', err);
@@ -877,6 +1029,12 @@ io.on('connection', async (socket) => {
     socket.join(`voice:${channel.id}`);
     socket.to(`voice:${channel.id}`).emit('voice:peer-joined', state);
     io.emit('voice:state', state);
+    if (socket.data.client < RECORDING_CLIENT_VERSION) socket.emit('fatal', { error: LEGACY_RELOAD_MESSAGE });
+    const recording = activeRecordings.get(channel.id);
+    if (recording) { // quem entra numa sala sendo gravada passa a ter acesso à gravação
+      recordings.addParticipants(recording.id, [userId]).catch((err) => console.error('[uvoz] erro registrando participante da gravação:', err));
+      warnLegacyRecordingClients(channel.id);
+    }
     return { peers: current, iceServers: iceServersFor(socket.id) };
   });
 
@@ -904,6 +1062,84 @@ io.on('connection', async (socket) => {
     const target = voiceStates.get(p?.to);
     if (!mine || !target || mine.channelId !== target.channelId) return;
     io.to(target.socketId).emit('signal', { from: socket.id, data: p.data });
+  });
+
+  // ----- Gravações das salas ------------------------------------------------
+  // Uma gravação por sala; todos na sala veem o aviso e qualquer um deles pode parar.
+  const displayName = (id) => store.users.get(id)?.displayName || 'Alguém';
+
+  on('recording:start', async (p) => {
+    const channel = store.getChannel(p.channelId);
+    if (!channel || voiceStates.get(socket.id)?.channelId !== channel.id) return { error: 'Entre na sala para gravar.' };
+    const mimeType = recordingMimeType(p.mimeType);
+    if (!mimeType) return { error: 'Este navegador não grava em um formato suportado.' };
+    const current = activeRecordings.get(channel.id);
+    if (current) {
+      return { error: current.userId === userId ? 'Você já está gravando esta sala.' : `${displayName(current.userId)} já está gravando esta sala.` };
+    }
+    const { id, startedAt } = await recordings.create({
+      channelId: channel.id, channelName: channel.name, startedBy: userId, mimeType, participantIds: usersInRoom(channel.id),
+    });
+    // Enquanto o banco respondia, outra pessoa pode ter começado a gravar ou você pode ter saído da sala.
+    if (activeRecordings.has(channel.id) || voiceStates.get(socket.id)?.channelId !== channel.id) {
+      await recordings.delete(id);
+      return { error: 'Não foi possível começar a gravação. Tente de novo.' };
+    }
+    const active = { id, channelId: channel.id, userId, socketId: socket.id, startedAt };
+    activeRecordings.set(channel.id, active);
+    broadcastRecording(channel.id);
+    warnLegacyRecordingClients(channel.id);
+    return { recording: publicRecording(active), maxMinutes: RECORDING_MAX_MINUTES };
+  });
+
+  // Depois de uma queda de conexão (ou de um deploy), o navegador que continuou gravando volta a ser o dono do aviso.
+  on('recording:resume', async (p) => {
+    const rec = await recordings.get(p.id);
+    if (!rec || Number(rec.started_by) !== userId || rec.status !== 'recording') return { error: 'A gravação não foi encontrada.' };
+    const channelId = rec.channel_id;
+    const current = activeRecordings.get(channelId);
+    if (!channelId || voiceStates.get(socket.id)?.channelId !== channelId || (current && current.id !== rec.id)) {
+      closingRecordings.set(rec.id, Date.now() + RECORDING_GRACE_MS); // deixa chegar o que já foi gravado
+      return { error: current && current.id !== rec.id ? `${displayName(current.userId)} começou outra gravação nesta sala.` : 'Você não está mais na sala.' };
+    }
+    closingRecordings.delete(rec.id);
+    const active = { id: rec.id, channelId, userId, socketId: socket.id, startedAt: Number(rec.started_at) };
+    activeRecordings.set(channelId, active);
+    broadcastRecording(channelId);
+    warnLegacyRecordingClients(channelId);
+    await recordings.addParticipants(rec.id, usersInRoom(channelId));
+    return { recording: publicRecording(active), maxMinutes: RECORDING_MAX_MINUTES };
+  });
+
+  on('recording:stop', async (p) => {
+    const active = activeRecordings.get(p.channelId);
+    if (!active || (p.onlyMine && active.userId !== userId)) return { ok: true };
+    if (active.userId !== userId && voiceStates.get(socket.id)?.channelId !== active.channelId) {
+      return { error: 'Entre na sala para parar a gravação.' };
+    }
+    endActiveRecording(active.channelId);
+    if (active.socketId !== socket.id) io.to(active.socketId).emit('recording:stop-request', { id: active.id, byUserId: userId });
+    return { ok: true };
+  });
+
+  on('recording:list', async () => ({
+    recordings: await recordings.list({ userId }),
+    retentionDays: RECORDING_RETENTION_DAYS,
+  }));
+
+  on('recording:speech', async (p) => {
+    const rec = await recordings.get(p.id);
+    if (!rec || !(await recordings.isParticipant(rec.id, userId))) return { error: 'Gravação não encontrada.' };
+    return { speech: await recordings.speech(rec.id) };
+  });
+
+  on('recording:delete', async (p) => {
+    const rec = await recordings.get(p.id);
+    if (!rec || !(await recordings.isParticipant(rec.id, userId))) return { error: 'Gravação não encontrada.' };
+    if (Number(rec.started_by) !== userId) return { error: 'Só quem gravou pode excluir a gravação.' };
+    if (rec.status === 'recording') return { error: 'Pare a gravação antes de excluí-la.' };
+    await recordings.delete(rec.id);
+    return { ok: true };
   });
 
   // ----- Estado inicial ------------------------------------------------------
@@ -937,6 +1173,7 @@ io.on('connection', async (socket) => {
       channels: store.listChannels(),
       users: [...store.users.values()].map((u) => ({ ...u, online: isOnline(u.id), lastSeen: store.lastSeenAt.get(u.id) || null })),
       voice: [...voiceStates.values()],
+      recordings: [...activeRecordings.values()].map(publicRecording),
       dms,
       // Formato antigo (lista só para quem atende), mantido para abas abertas antes da fila para toda a equipe.
       support: isSupportAgent ? supportConversations : null,
@@ -946,7 +1183,10 @@ io.on('connection', async (socket) => {
       initial, // mensagens da conversa que o cliente vai abrir (economiza uma ida e volta)
       iceServers: iceServersFor(socket.id),
       maxPeersPerRoom: MAX_PEERS_PER_ROOM,
+      version: assets.version,
     });
+    // Abas abertas antes da gravação de chamadas não sabem recarregar sozinhas: pede que recarreguem.
+    if (socket.data.client < RECORDING_CLIENT_VERSION) socket.emit('fatal', { error: LEGACY_RELOAD_MESSAGE });
     // Aba de quem atende carregada antes desta versão: funciona no formato antigo, mas só vê as filas novas ao recarregar.
     if ((myInboxes.length || answerable.length) && !(Number(socket.handshake.auth?.client) >= CLIENT_VERSION)) {
       socket.emit('fatal', { error: 'O UVoz foi atualizado. Recarregue a página (Ctrl+R) para usar as novidades do atendimento.' });
@@ -1180,6 +1420,8 @@ function leaveVoice(socket) {
   const state = voiceStates.get(socket.id);
   if (!state) return;
   voiceStates.delete(socket.id);
+  // Quem gravava saiu (ou caiu): o aviso sai da sala. Se for só uma queda, o navegador retoma ao voltar.
+  if (activeRecordings.get(state.channelId)?.socketId === socket.id) endActiveRecording(state.channelId);
   socket.leave(`voice:${state.channelId}`);
   socket.to(`voice:${state.channelId}`).emit('voice:peer-left', { socketId: socket.id });
   io.emit('voice:state', { socketId: socket.id, userId: state.userId, channelId: null });
@@ -1191,6 +1433,9 @@ app.use((err, req, res, next) => {
   }
   if (req.path === '/api/profile/avatar' && err.type === 'entity.too.large') {
     return res.status(413).json({ error: 'A imagem deve ter no máximo 10 MB.' });
+  }
+  if (req.path.startsWith('/api/recordings/') && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Pedaço de gravação grande demais.' });
   }
   console.error('[uvoz] erro HTTP:', err);
   next(err);
@@ -1215,6 +1460,20 @@ async function main() {
   await runAttachmentCleanup().catch((err) => console.error('[uvoz] erro limpando anexos:', err));
   setInterval(() => runAttachmentCleanup()
     .catch((err) => console.error('[uvoz] erro limpando anexos:', err)), 60 * 60 * 1000).unref();
+  // Gravações: encerra as que pararam de receber áudio (navegador fechado) e apaga as vencidas.
+  const runRecordingCleanup = async () => {
+    const now = Date.now();
+    for (const [id, deadline] of closingRecordings) if (deadline < now) closingRecordings.delete(id);
+    // Também as que ainda mostram o aviso na sala: o navegador manda um pedaço a cada 10 s.
+    for (const stale of await recordings.stale(now - RECORDING_STALE_MS)) {
+      if (closingRecordings.has(stale.id)) continue;
+      const rec = await recordings.get(stale.id);
+      if (rec) await finishRecording(rec, null, null);
+    }
+    if (RECORDING_RETENTION_DAYS) await recordings.purgeExpired(now - RECORDING_RETENTION_DAYS * 86400_000);
+  };
+  setInterval(() => runRecordingCleanup()
+    .catch((err) => console.error('[uvoz] erro na limpeza das gravações:', err)), 60 * 1000).unref();
   loadAssets();
   await auth.purgeExpiredSessions(pool);
   setInterval(() => auth.purgeExpiredSessions(pool).catch(() => {}), 6 * 3600 * 1000).unref();

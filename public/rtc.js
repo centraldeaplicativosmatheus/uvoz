@@ -615,5 +615,83 @@
     }
   }
 
-  window.UVozRTC = { VoiceSession, SpeakingDetector, NoiseSuppressor, preloadNoise: () => { if (NoiseSuppressor.supported()) loadNoiseLib().catch(() => {}); } };
+  /**
+   * Gravação da chamada: mistura num único áudio (mono) o microfone de quem grava e tudo o que ele recebe —
+   * as vozes dos outros e o som das telas compartilhadas. O arquivo sai em pedaços (onData) a cada
+   * "timeslice" ms; juntos, na ordem, formam o arquivo completo.
+   */
+  class CallRecorder {
+    static mimeType() {
+      if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+      return ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4;codecs=opus', 'audio/mp4']
+        .find((t) => MediaRecorder.isTypeSupported(t)) || '';
+    }
+
+    static supported() {
+      return !!(window.AudioContext || window.webkitAudioContext) && !!CallRecorder.mimeType();
+    }
+
+    constructor({ onData, onError, timeslice = 10000, bitsPerSecond = 32000 }) {
+      this.onData = onData;
+      this.onError = onError || (() => {});
+      this.timeslice = timeslice;
+      this.bitsPerSecond = bitsPerSecond; // 32 kbps em Opus: voz clara, ~15 MB por hora
+      this.mimeType = CallRecorder.mimeType();
+      this.sources = new Map(); // trackId -> MediaStreamAudioSourceNode
+    }
+
+    start(tracks) {
+      const ctx = (this.ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 }));
+      this.mix = new GainNode(ctx, { gain: 1 });
+      // Segura os picos quando várias pessoas falam ao mesmo tempo (a soma estouraria).
+      this.limiter = new DynamicsCompressorNode(ctx, { threshold: -6, knee: 6, ratio: 12, attack: 0.003, release: 0.25 });
+      this.dest = ctx.createMediaStreamDestination();
+      this.dest.channelCount = 1;
+      this.dest.channelCountMode = 'explicit';
+      this.mix.connect(this.limiter).connect(this.dest);
+      this.sync(tracks);
+      const rec = (this.recorder = new MediaRecorder(this.dest.stream, { mimeType: this.mimeType, audioBitsPerSecond: this.bitsPerSecond }));
+      rec.ondataavailable = (e) => { if (e.data && e.data.size) this.onData(e.data); };
+      rec.onerror = (e) => this.onError(e.error || e);
+      this.stopped = new Promise((resolve) => { rec.onstop = resolve; });
+      rec.start(this.timeslice);
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    }
+
+    /** Liga na mistura as faixas de áudio atuais e desliga as que saíram (gente que entrou/saiu, tela, microfone). */
+    sync(tracks) {
+      if (!this.ctx || this.ctx.state === 'closed') return;
+      const want = new Map();
+      for (const t of tracks) if (t && t.kind === 'audio' && t.readyState === 'live') want.set(t.id, t);
+      for (const [id, src] of this.sources) {
+        if (want.has(id)) continue;
+        try { src.disconnect(); } catch { /* ignore */ }
+        this.sources.delete(id);
+      }
+      for (const [id, track] of want) {
+        if (this.sources.has(id)) continue;
+        try {
+          const src = this.ctx.createMediaStreamSource(new MediaStream([track]));
+          src.connect(this.mix);
+          this.sources.set(id, src);
+        } catch (err) {
+          console.warn('[rtc] gravação: faixa de áudio ignorada', err);
+        }
+      }
+    }
+
+    /** Para e espera o último pedaço sair (o "dataavailable" final vem antes do "stop"). */
+    async stop() {
+      const rec = this.recorder;
+      if (rec && rec.state !== 'inactive') {
+        try { rec.stop(); } catch { /* já parado */ }
+        await this.stopped;
+      }
+      for (const src of this.sources.values()) { try { src.disconnect(); } catch { /* ignore */ } }
+      this.sources.clear();
+      if (this.ctx && this.ctx.state !== 'closed') await this.ctx.close().catch(() => {});
+    }
+  }
+
+  window.UVozRTC = { VoiceSession, SpeakingDetector, NoiseSuppressor, CallRecorder, preloadNoise: () => { if (NoiseSuppressor.supported()) loadNoiseLib().catch(() => {}); } };
 })();
