@@ -24,7 +24,9 @@ const { createPool, migrate } = require('./lib/db');
 const { Store, scopeKey, ATTACHMENT_RETENTION_MS } = require('./lib/store');
 const auth = require('./lib/auth');
 const { SupportStore, parseLead, parseHours, isOpen, contactFileType } = require('./lib/support');
-const { RecordingStore, recordingMimeType, sanitizeSpeech, EXTENSIONS: RECORDING_EXTENSIONS, UUID_RE } = require('./lib/recordings');
+const {
+  RecordingStore, recordingMimeType, recordingKind, sanitizeSpeech, EXTENSIONS: RECORDING_EXTENSIONS, UUID_RE,
+} = require('./lib/recordings');
 
 // ---------------------------------------------------------------------------
 // Configuração
@@ -86,8 +88,13 @@ const RECORDING_RETENTION_DAYS = (() => {
   return Number.isFinite(days) && days > 0 ? days : 0;
 })();
 const RECORDING_MAX_MINUTES = Number(process.env.RECORDING_MAX_MINUTES) > 0 ? Number(process.env.RECORDING_MAX_MINUTES) : 240;
-const RECORDING_MAX_BYTES = 400 * 1024 * 1024;
-const RECORDING_CHUNK_LIMIT = 4 * 1024 * 1024;
+// Tamanho máximo por gravação: o áudio tem ~15 MB por hora e o vídeo (720p), ~400 MB por hora.
+const RECORDING_MAX_BYTES = { audio: 400 * 1024 * 1024, video: 3 * 1024 * 1024 * 1024 };
+const RECORDING_CHUNK_LIMIT = 8 * 1024 * 1024;
+// Links para tocar e baixar as gravações sem cabeçalho de login (<video src>, download do navegador).
+// Valem por 12 h e para uma pessoa; o segredo muda a cada reinício do servidor.
+const RECORDING_LINK_SECRET = crypto.randomBytes(32);
+const RECORDING_LINK_TTL_MS = 12 * 3600 * 1000;
 const RECORDING_GRACE_MS = 45 * 1000; // depois de parar (ou de uma queda), para os últimos pedaços chegarem
 const RECORDING_STALE_MS = 3 * 60 * 1000; // sem pedaços novos há esse tempo: o navegador fechou; encerra
 // A partir desta versão o app.js mostra o aviso de gravação; abas mais antigas recebem um aviso para recarregar.
@@ -632,7 +639,7 @@ app.get('/api/attachments/:id', asyncRoute(async (req, res) => {
 // ---------------------------------------------------------------------------
 // O navegador de quem grava mistura o áudio da chamada e envia um pedaço a cada poucos segundos; ao parar,
 // avisa o fim com a duração e a linha do tempo de quem falou. Só quem estava na sala ouve e baixa.
-const publicRecording = (r) => ({ id: r.id, channelId: r.channelId, userId: r.userId, startedAt: r.startedAt });
+const publicRecording = (r) => ({ id: r.id, channelId: r.channelId, userId: r.userId, startedAt: r.startedAt, kind: r.kind });
 const usersInRoom = (channelId) =>
   [...new Set([...voiceStates.values()].filter((v) => v.channelId === channelId).map((v) => v.userId))];
 
@@ -678,11 +685,48 @@ async function finishRecording(rec, durationMs, speech) {
   return recordings.finish(rec.id, { durationMs: duration, speech: sanitizeSpeech(speech, duration, participants) });
 }
 
+const RECORDING_DATE_FMT = new Intl.DateTimeFormat('en-CA', {
+  timeZone: process.env.SUPPORT_TIMEZONE || 'America/Sao_Paulo',
+  year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
+});
+
+/** "gravacao-video-sala-geral-2026-11-30-14h05.webm", no horário de Brasília (ou de SUPPORT_TIMEZONE). */
 function recordingFileName(rec) {
-  const d = new Date(Number(rec.started_at));
-  const pad = (n) => String(n).padStart(2, '0');
-  const stamp = `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}-${pad(d.getHours())}h${pad(d.getMinutes())}`;
-  return `gravacao-${slugify(rec.channel_name) || 'sala'}-${stamp}.${RECORDING_EXTENSIONS[rec.mime_type] || 'webm'}`;
+  const p = Object.fromEntries(RECORDING_DATE_FMT.formatToParts(new Date(Number(rec.started_at))).map((x) => [x.type, x.value]));
+  const stamp = `${p.year}-${p.month}-${p.day}-${p.hour}h${p.minute}`;
+  const kind = recordingKind(rec.mime_type) === 'video' ? 'video' : 'audio';
+  return `gravacao-${kind}-${slugify(rec.channel_name) || 'sala'}-${stamp}.${RECORDING_EXTENSIONS[rec.mime_type] || 'webm'}`;
+}
+
+const recordingLinkSig = (id, userId, exp) =>
+  crypto.createHmac('sha256', RECORDING_LINK_SECRET).update(`${id}:${userId}:${exp}`).digest('base64url');
+
+/** Links da gravação para esta pessoa: "url" para tocar na página e "downloadUrl" para baixar. */
+function recordingLinks(id, userId) {
+  const exp = Date.now() + RECORDING_LINK_TTL_MS;
+  const url = `/api/recordings/${id}/file?u=${userId}&exp=${exp}&sig=${recordingLinkSig(id, userId, exp)}`;
+  return { url, downloadUrl: `${url}&download=1` };
+}
+
+/** Quem abriu o link (null se o link não vale). */
+function recordingLinkUser(id, query) {
+  const userId = Number(query.u);
+  const exp = Number(query.exp);
+  if (!Number.isSafeInteger(userId) || !(exp > Date.now())) return null;
+  const expected = Buffer.from(recordingLinkSig(id, userId, exp));
+  const given = Buffer.from(String(query.sig || ''));
+  return given.length === expected.length && crypto.timingSafeEqual(given, expected) ? userId : null;
+}
+
+/** "bytes=início-fim" (um trecho só). null = arquivo inteiro; false = trecho impossível. */
+function parseRange(header, total) {
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(header || '').trim());
+  if (!m || (!m[1] && !m[2])) return null;
+  let start;
+  let end;
+  if (!m[1]) { start = Math.max(0, total - Number(m[2])); end = total - 1; }
+  else { start = Number(m[1]); end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1; }
+  return start <= end && start < total ? { start, end } : false;
 }
 
 async function requireUser(req, res) {
@@ -705,6 +749,11 @@ app.post('/api/recordings/:id/chunks/:seq', express.raw({ type: 'application/oct
   // até reconectar e retomar a gravação.
   if (!recordingAcceptsChunks(id, userId)) return res.status(409).json({ error: 'A gravação não está ativa.', retry: true });
   const result = await recordings.appendChunk(id, userId, seq, req.body, RECORDING_MAX_BYTES);
+  if (result.status === 413) {
+    // Chegou ao tamanho máximo: encerra com o que já foi gravado.
+    const rec = await recordings.get(id);
+    if (rec) await finishRecording(rec, null, null);
+  }
   if (!result.ok) return res.status(result.status).json({ error: result.error });
   res.json({ ok: true });
 }));
@@ -717,31 +766,59 @@ app.post('/api/recordings/:id/finish', express.json({ limit: '2mb' }), asyncRout
   res.json({ recording: await finishRecording(rec, req.body?.durationMs, req.body?.speech) });
 }));
 
+// Aceita o login no cabeçalho ou um link assinado (para <audio>/<video> e para o download do navegador, que
+// baixa direto para o disco). Atende "Range" para avançar o vídeo sem baixar tudo.
 app.get('/api/recordings/:id/file', asyncRoute(async (req, res) => {
-  const userId = await requireUser(req, res);
-  if (!userId) return;
+  let userId;
+  if (req.query.sig) {
+    userId = recordingLinkUser(req.params.id, req.query);
+    if (!userId || !store.users.has(userId)) return res.status(403).json({ error: 'Link expirado. Abra a lista de gravações de novo.' });
+  } else {
+    userId = await requireUser(req, res);
+    if (!userId) return;
+  }
   const rec = await recordings.get(req.params.id);
   if (!rec || !(await recordings.isParticipant(rec.id, userId))) return res.status(404).json({ error: 'Gravação não encontrada.' });
   if (rec.status !== 'ready') return res.status(409).json({ error: 'A gravação ainda não terminou.' });
-  res.attachment(recordingFileName(rec));
-  res.set({
+  const chunks = await recordings.chunkSizes(rec.id);
+  const total = chunks.reduce((sum, c) => sum + c.size, 0);
+  const range = parseRange(req.headers.range, total);
+  if (range === false) return res.status(416).set('Content-Range', `bytes */${total}`).end();
+  const { start, end } = range || { start: 0, end: total - 1 };
+  if (req.query.download) res.attachment(recordingFileName(rec));
+  res.status(range ? 206 : 200).set({
     'Content-Type': rec.mime_type,
-    'Content-Length': String(rec.size_bytes),
+    'Content-Length': String(end - start + 1),
+    'Accept-Ranges': 'bytes',
     'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'private, no-store',
   });
+  if (range) res.set('Content-Range', `bytes ${start}-${end}/${total}`);
+  if (req.method === 'HEAD' || !total) return res.end();
+  // Pedaços que cobrem o trecho pedido e onde cada um começa no arquivo.
+  const offsets = new Map();
+  let first = null;
+  let last = null;
+  for (let i = 0, pos = 0; i < chunks.length; pos += chunks[i].size, i++) {
+    if (pos + chunks[i].size <= start || pos > end) continue;
+    offsets.set(chunks[i].seq, pos);
+    if (first === null) first = chunks[i].seq;
+    last = chunks[i].seq;
+  }
   let closed = false;
   res.on('close', () => { closed = true; });
   try {
-    await recordings.eachChunk(rec.id, (data) => {
+    await recordings.eachChunk(rec.id, (whole, seq) => {
       if (closed) return false;
+      const pos = offsets.get(seq);
+      const data = whole.subarray(Math.max(0, start - pos), Math.min(whole.length, end - pos + 1));
       if (res.write(data)) return true;
       return new Promise((resolve) => {
         const done = () => { res.off('drain', done); res.off('close', done); resolve(!closed); };
         res.on('drain', done);
         res.on('close', done);
       });
-    });
+    }, first, last);
     res.end();
   } catch (err) {
     console.error('[uvoz] erro enviando gravação:', err);
@@ -1085,7 +1162,7 @@ io.on('connection', async (socket) => {
       await recordings.delete(id);
       return { error: 'Não foi possível começar a gravação. Tente de novo.' };
     }
-    const active = { id, channelId: channel.id, userId, socketId: socket.id, startedAt };
+    const active = { id, channelId: channel.id, userId, socketId: socket.id, startedAt, kind: recordingKind(mimeType) };
     activeRecordings.set(channel.id, active);
     broadcastRecording(channel.id);
     warnLegacyRecordingClients(channel.id);
@@ -1103,7 +1180,9 @@ io.on('connection', async (socket) => {
       return { error: current && current.id !== rec.id ? `${displayName(current.userId)} começou outra gravação nesta sala.` : 'Você não está mais na sala.' };
     }
     closingRecordings.delete(rec.id);
-    const active = { id: rec.id, channelId, userId, socketId: socket.id, startedAt: Number(rec.started_at) };
+    const active = {
+      id: rec.id, channelId, userId, socketId: socket.id, startedAt: Number(rec.started_at), kind: recordingKind(rec.mime_type),
+    };
     activeRecordings.set(channelId, active);
     broadcastRecording(channelId);
     warnLegacyRecordingClients(channelId);
@@ -1123,7 +1202,9 @@ io.on('connection', async (socket) => {
   });
 
   on('recording:list', async () => ({
-    recordings: await recordings.list({ userId }),
+    recordings: (await recordings.list({ userId })).map((r) => ({
+      ...r, kind: recordingKind(r.mimeType), ...(r.status === 'ready' ? recordingLinks(r.id, userId) : {}),
+    })),
     retentionDays: RECORDING_RETENTION_DAYS,
   }));
 

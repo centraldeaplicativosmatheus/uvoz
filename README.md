@@ -17,7 +17,7 @@ Plataforma de comunicação interna com:
 - **Supressão de ruído com IA**: remove ventilador, ar-condicionado, teclado, zumbido e barulho de fundo do seu
   microfone antes de enviar (botão **Ruído** ou `Ctrl+B`; ligada por padrão e lembrada pelo navegador).
 - **Compartilhamento de tela** (com áudio do sistema/aba quando o navegador permite). A tela compartilhada ganha destaque automaticamente.
-- **Gravação das chamadas**: botão **Gravar** na sala grava o áudio de todos, para mandar para a IA depois; todos na sala veem o aviso e as gravações ficam em **Gravações**, no topo da sala (veja "Gravação das chamadas").
+- **Gravação das chamadas**: botões **Gravar áudio** e **Gravar vídeo** na sala, para mandar para a IA depois; todos na sala veem o aviso e as gravações ficam em **Gravações**, no topo da sala (veja "Gravação das chamadas").
 - **Presença**: membros online/offline ("visto há…"), em qual sala cada um está, ícones de câmera, microfone mudo e selo "AO VIVO".
 - Criação e exclusão de canais e salas, modo foco e tela cheia por participante, atalhos `Ctrl+D` (microfone), `Ctrl+E` (câmera), `Ctrl+B` (supressão de ruído) e `↑` (editar sua última mensagem), layout adaptável para desktop, notebooks, tablets, celulares e telas baixas.
 
@@ -253,30 +253,35 @@ cd desktop && npm install && npm start
 
 ## Gravação das chamadas
 
-Numa sala de voz, o botão **Gravar** grava o áudio da chamada para mandar para a IA depois (resumo, ata,
-transcrição).
+Numa sala de voz há dois botões, para gravar a chamada e mandar para a IA depois (resumo, ata, transcrição):
 
-- **O que entra**: um único áudio com o microfone de quem grava e tudo o que ele ouve na chamada — as vozes dos
-  outros e o som das telas compartilhadas. Vídeo e tela não são gravados. O microfone entra já com a supressão de
-  ruído, então o áudio chega limpo para a IA.
-- **Aviso para todos**: enquanto grava, a sala mostra "Gravando" com o tempo e quem gravou, a sala ganha o selo
-  **REC** na lista e quem entra é avisado. **Qualquer pessoa na sala pode parar** a gravação (botão vermelho
-  **Gravando**). Abas abertas com uma versão do UVoz anterior à gravação recebem um aviso para recarregar a página.
+- **Gravar áudio**: um único áudio com o microfone de quem grava e tudo o que ele ouve na chamada — as vozes dos
+  outros e o som das telas compartilhadas. O microfone entra já com a supressão de ruído, então o áudio chega
+  limpo para a IA.
+- **Gravar vídeo**: a chamada como aparece na tela (câmeras, telas compartilhadas, nome de cada um, foto de quem
+  está sem câmera e contorno verde em quem fala), em 1280×720 a 15 quadros por segundo, com o mesmo áudio. Com
+  tela compartilhada, ela fica grande e as pessoas numa coluna ao lado. Exige mais do computador de quem grava.
+- **Aviso para todos**: enquanto grava, a sala mostra "Gravando áudio" ou "Gravando vídeo" com o tempo e quem
+  gravou, a sala ganha o selo **REC** na lista e quem entra é avisado. **Qualquer pessoa na sala pode parar** a
+  gravação (botão vermelho **Gravando**). Abas abertas com uma versão do UVoz anterior à gravação recebem um aviso para recarregar a página.
 - **Quem acessa**: só quem estava na sala em algum momento da gravação. Em **Gravações** (botão no topo de
-  qualquer sala) cada um vê as suas: **Ouvir**, **Baixar áudio** e **Quem falou (.txt)**. Só quem gravou pode
-  excluir.
+  qualquer sala) cada um vê as suas: **Ouvir**/**Assistir**, **Baixar áudio**/**Baixar vídeo** e **Quem falou
+  (.txt)**. Só quem gravou pode excluir. A reprodução e o download saem direto do servidor, aos poucos (dá para
+  avançar o vídeo sem baixar tudo), por links que valem 12 horas só para quem abriu a lista.
 - **Quem falou (.txt)**: participantes e a lista de trechos com quem estava falando em cada um (vinda do detector
   de fala da chamada). Envie esse texto junto do áudio para a IA saber de quem é cada voz.
-- **Formato**: WebM com áudio Opus mono a 32 kbps (cerca de 15 MB por hora), com a duração gravada no
-  cabeçalho. É aceito diretamente por serviços de transcrição como o Whisper; se algum serviço pedir MP3,
-  converta com `ffmpeg -i gravacao.webm gravacao.mp3`. No Safari, o arquivo sai em `.m4a`.
+- **Formato**: WebM, com a duração gravada no cabeçalho. Áudio: Opus mono a 32 kbps (cerca de 15 MB por hora).
+  Vídeo: VP8 a ~800 kbps com o mesmo áudio (cerca de 400 MB por hora). É aceito diretamente por serviços de
+  transcrição como o Whisper; se algum serviço pedir MP3 ou MP4, converta com
+  `ffmpeg -i gravacao.webm gravacao.mp3` (ou `gravacao.mp4`). No Safari, o áudio sai em `.m4a`.
 - **Como é salvo**: o navegador de quem grava mistura o áudio e envia um pedaço a cada 10 segundos para o
   servidor, que guarda os pedaços no MySQL (tabelas `recordings`, `recording_chunks` e `recording_participants`,
-  incluídas nos backups). Uma queda de rede ou um deploy no meio da chamada não interrompe a gravação: o navegador
+  incluídas nos backups — vídeos pesam: acompanhe o tamanho do banco). Uma queda de rede ou um deploy no meio da chamada não interrompe a gravação: o navegador
   reenvia o que faltou e retoma sozinho ao reconectar. Se a aba for fechada sem parar, perde-se no máximo o último
   pedaço e o servidor encerra a gravação sozinho em até 4 minutos.
-- **Limites**: uma gravação por sala, até `RECORDING_MAX_MINUTES` (padrão: 4 horas). As gravações são apagadas
-  depois de `RECORDING_RETENTION_DAYS` (padrão: 30 dias).
+- **Limites**: uma gravação por sala, até `RECORDING_MAX_MINUTES` (padrão: 4 horas) e no máximo 400 MB (áudio) ou
+  3 GB (vídeo); ao chegar no limite, a gravação é encerrada e salva. As gravações são apagadas depois de
+  `RECORDING_RETENTION_DAYS` (padrão: 30 dias).
 
 ## Suporte a clientes (widget)
 
@@ -417,7 +422,7 @@ lib/db.js          Conexão MySQL e migrações do esquema
 lib/auth.js        Senhas (scrypt), sessões e limite de tentativas
 lib/store.js       Consultas: usuários, canais, mensagens, DMs, menções, não lidas
 lib/support.js     Suporte e leads: token do cliente, chave do visitante, horário, aplicações, contatos e conversas
-lib/recordings.js  Gravações das salas: pedaços de áudio, participantes, linha do tempo de quem falou e duração do WebM
+lib/recordings.js  Gravações das salas (áudio e vídeo): pedaços do arquivo, participantes, linha do tempo de quem falou e duração do WebM
 lib/env.js         Leitura do .env
 scripts/           Administração (redefinir senha, remover conta, quem atende suporte e leads, aplicações e sites)
 deploy/coturn/     Instalação do servidor TURN

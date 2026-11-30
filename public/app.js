@@ -2576,7 +2576,8 @@
   $('#ctl-noise').addEventListener('click', toggleNoise);
   $('#ctl-cam').addEventListener('click', toggleCam);
   $('#ctl-screen').addEventListener('click', toggleScreen);
-  $('#ctl-rec').addEventListener('click', toggleRecording);
+  $('#ctl-rec-audio').addEventListener('click', () => toggleRecording('audio'));
+  $('#ctl-rec-video').addEventListener('click', () => toggleRecording('video'));
   $('#ctl-leave').addEventListener('click', () => leaveCall());
   $('#voice-panel-leave').addEventListener('click', () => leaveCall());
   $('#voice-panel-room').addEventListener('click', () => state.call && openView({ type: 'voice', id: state.call.channelId }));
@@ -2600,10 +2601,12 @@
   // -------------------------------------------------------------------------
   // Gravação das chamadas (para mandar para a IA depois)
   // -------------------------------------------------------------------------
-  // Quem clica em Gravar mistura o áudio da sala no próprio navegador e envia um pedaço a cada 10 s (uma queda
-  // perde só o último pedaço). Todos na sala veem o aviso e qualquer um pode parar. Junto do áudio vai a linha
-  // do tempo de quem falou, vinda do detector de fala, para a IA saber de quem é cada voz.
-  const RECORDING_EXT = { 'audio/webm': 'webm', 'audio/ogg': 'ogg', 'audio/mp4': 'm4a' };
+  // Dois botões: "Gravar áudio" e "Gravar vídeo" (a chamada como aparece na tela, com a voz). Quem clica mistura
+  // o áudio da sala no próprio navegador e envia um pedaço a cada 10 s (uma queda perde só o último pedaço).
+  // Todos na sala veem o aviso e qualquer um pode parar. Junto vai a linha do tempo de quem falou, vinda do
+  // detector de fala, para a IA saber de quem é cada voz.
+  const KIND_LABEL = { audio: 'áudio', video: 'vídeo' };
+  const recordingKindOf = (r) => (r?.kind === 'video' ? 'video' : 'audio');
   const CHUNK_RETRY_DELAYS = [1, 2, 4, 8, 15, 15, 15, 15, 15, 15].map((s) => s * 1000); // ~2 min, cobre um deploy
   const MAX_SPEECH_SEGMENTS = 20000;
   let savingRecordings = 0; // gravações paradas ainda enviando o fim (a atualização automática espera)
@@ -2634,12 +2637,31 @@
     return tracks;
   }
 
+  /** O que a gravação em vídeo desenha: os mesmos blocos do palco, com nome, foto e quem está falando. */
+  function recordingScene() {
+    if (!state.call) return [];
+    return desiredTiles().map((t) => {
+      const sid = t.local ? state.socket?.id : t.sid;
+      const photo = tiles.get(t.key)?.root.querySelector('.avatar-image');
+      return {
+        kind: t.kind,
+        stream: t.stream,
+        showVideo: !!t.showVideo,
+        name: t.kind === 'screen' ? `Tela de ${t.user.displayName}` : t.user.displayName,
+        color: t.user.color,
+        initials: initials(t.user.displayName),
+        avatarSrc: photo?.getAttribute('src') || null,
+        speaking: t.kind === 'cam' && state.speaking.has(sid),
+      };
+    });
+  }
+
   function syncRecording() {
     const rec = state.rec;
     if (rec?.recorder && !rec.stopping && state.call?.channelId === rec.channelId) rec.recorder.sync(recordingTracks());
   }
 
-  function toggleRecording() {
+  function toggleRecording(kind) {
     const call = state.call;
     if (!call) return;
     if (state.rec) {
@@ -2648,25 +2670,25 @@
     }
     const active = state.recordings.get(call.channelId);
     if (active) {
-      if (!confirm(`${userName(active.userId)} está gravando esta chamada. Parar a gravação?`)) return;
+      if (!confirm(`${userName(active.userId)} está gravando esta chamada (${KIND_LABEL[recordingKindOf(active)]}). Parar a gravação?`)) return;
       state.socket.emit('recording:stop', { channelId: call.channelId }, (res) => res?.error && toast(res.error, 'error'));
       return;
     }
-    startRecording();
+    startRecording(kind);
   }
 
-  function startRecording() {
+  function startRecording(kind) {
     const call = state.call;
     const { CallRecorder } = window.UVozRTC;
-    if (!CallRecorder.supported()) return toast('Este navegador não consegue gravar a chamada. Use o Chrome ou o Edge atualizados.', 'error');
+    if (!CallRecorder.supported(kind)) return toast(`Este navegador não consegue gravar ${kind === 'video' ? 'vídeo' : 'a chamada'}. Use o Chrome ou o Edge atualizados.`, 'error');
     if (call.rejoining) return toast('Espere a chamada reconectar para gravar.', 'error');
     const rec = {
-      id: null, channelId: call.channelId, token: state.token, recorder: null, seq: 0, queue: Promise.resolve(),
+      id: null, kind, channelId: call.channelId, token: state.token, recorder: null, seq: 0, queue: Promise.resolve(),
       startedAt: 0, speech: [], open: new Map(), starting: true, stopping: false, failed: false,
     };
     state.rec = rec;
     updateRecordingUI();
-    state.socket.timeout(10000).emit('recording:start', { channelId: call.channelId, mimeType: CallRecorder.mimeType() }, (err, res) => {
+    state.socket.timeout(10000).emit('recording:start', { channelId: call.channelId, mimeType: CallRecorder.mimeType(kind) }, (err, res) => {
       rec.starting = false;
       if (state.rec !== rec) { // cancelada (saiu da sala) enquanto o servidor respondia
         if (res?.recording) {
@@ -2687,6 +2709,8 @@
       rec.id = res.recording.id;
       state.recordings.set(rec.channelId, res.recording);
       rec.recorder = new CallRecorder({
+        kind,
+        scene: recordingScene,
         onData: (blob) => queueChunk(rec, blob),
         onError: (e) => {
           console.error('[uvoz] erro no gravador:', e);
@@ -2705,7 +2729,7 @@
       rec.limitTimer = setTimeout(() => stopRecording(rec, `A gravação chegou ao limite de ${fmtMinutes(res.maxMinutes)} e foi encerrada.`, 'info'),
         res.maxMinutes * 60_000);
       playTone('record');
-      toast('Gravando a chamada. Todos na sala veem o aviso de gravação.');
+      toast(`Gravando ${kind === 'video' ? 'vídeo e áudio' : 'o áudio'} da chamada. Todos na sala veem o aviso de gravação.`);
       updateRecordingUI();
       renderVoiceChannels();
     });
@@ -2831,7 +2855,7 @@
     const mine = (r) => !!r && (state.rec?.id === r.id || r.userId === state.me.id);
     if (inRoom && recording && !before && !mine(recording)) {
       playTone('record');
-      toast(`${userName(recording.userId)} começou a gravar esta chamada.`);
+      toast(`${userName(recording.userId)} começou a gravar esta chamada (${KIND_LABEL[recordingKindOf(recording)]}).`);
     }
     if (inRoom && !recording && before && !mine(before)) toast('A gravação desta chamada foi encerrada.');
     renderVoiceChannels();
@@ -2843,24 +2867,34 @@
   function updateRecordingUI() {
     const call = state.call;
     const { CallRecorder } = window.UVozRTC;
-    const btn = $('#ctl-rec');
     const mine = state.rec && state.rec.channelId === call?.channelId ? state.rec : null;
     const active = call ? state.recordings.get(call.channelId) : null;
     const since = mine ? mine.startedAt : active?.startedAt;
     const elapsed = since ? fmtClock(Date.now() - since) : '';
-    btn.classList.toggle('rec', !!(mine || active));
-    btn.setAttribute('aria-pressed', String(!!(mine || active)));
-    btn.disabled = !call || !!mine?.starting || (!mine && !active && !CallRecorder.supported());
-    btn.querySelector('span').textContent = mine ? (mine.starting ? 'Iniciando…' : elapsed) : active ? 'Gravando' : 'Gravar';
-    btn.title = mine ? 'Parar a gravação'
-      : active ? `${userName(active.userId)} está gravando. Clique para parar.`
-        : CallRecorder.supported() ? 'Gravar o áudio da chamada para mandar para a IA depois' : 'Este navegador não consegue gravar a chamada';
+    // Durante uma gravação fica só o botão dela (vermelho, com o tempo); o outro some.
+    const current = mine ? mine.kind : active ? recordingKindOf(active) : null;
+    for (const kind of ['audio', 'video']) {
+      const btn = $(`#ctl-rec-${kind}`);
+      const on = current === kind;
+      btn.hidden = !!current && !on;
+      btn.classList.toggle('rec', on);
+      btn.setAttribute('aria-pressed', String(on));
+      btn.disabled = !call || !!mine?.starting || (!current && !CallRecorder.supported(kind));
+      btn.querySelector('span').textContent = on
+        ? (mine ? (mine.starting ? 'Iniciando…' : elapsed) : 'Gravando')
+        : kind === 'video' ? 'Gravar vídeo' : 'Gravar áudio';
+      btn.title = on && mine ? 'Parar a gravação'
+        : on ? `${userName(active.userId)} está gravando. Clique para parar.`
+          : !CallRecorder.supported(kind) ? 'Este navegador não consegue gravar a chamada'
+            : kind === 'video' ? 'Gravar a chamada em vídeo (câmeras, telas e voz) para mandar para a IA depois'
+              : 'Gravar só o áudio da chamada para mandar para a IA depois';
+    }
     const banner = $('#stage-rec');
     const show = !!since;
     banner.hidden = !show;
     if (show) {
       const by = (mine || active.userId === state.me.id) ? 'você' : userName(active.userId);
-      banner.textContent = `Gravando ${elapsed} · por ${by}`;
+      banner.textContent = `Gravando ${KIND_LABEL[current]} ${elapsed} · por ${by}`;
     }
     const tick = !!(call && since);
     if (tick && !recTicker) recTicker = setInterval(updateRecordingUI, 1000);
@@ -2869,8 +2903,7 @@
 
   // ----- Lista de gravações ----------------------------------------------------
   const recordingsDialog = $('#recordings-dialog');
-  const recordingBlobs = new Map(); // id -> Promise<Blob> (baixado uma vez por abertura da lista)
-  const recordingPlayers = new Map(); // id -> { audio, url } (mantidos ao redesenhar, para não parar o áudio)
+  const recordingPlayers = new Map(); // id -> <audio>/<video> (mantidos ao redesenhar, para não parar de tocar)
   let recordingsSeq = 0;
 
   $('#room-recordings').addEventListener('click', () => {
@@ -2879,9 +2912,8 @@
     recordingsDialog.showModal();
   });
   recordingsDialog.addEventListener('close', () => {
-    for (const { audio, url } of recordingPlayers.values()) { audio.pause(); URL.revokeObjectURL(url); }
+    for (const player of recordingPlayers.values()) { player.pause(); player.removeAttribute('src'); player.load(); }
     recordingPlayers.clear();
-    recordingBlobs.clear();
     $('#recordings-list').replaceChildren();
   });
 
@@ -2892,7 +2924,7 @@
       if (res?.error) return toast(res.error, 'error');
       $('#recordings-hint').textContent = 'Aqui ficam as gravações das chamadas em que você estava'
         + (res.retentionDays ? `, por ${res.retentionDays} dias` : '')
-        + '. Para mandar para a IA, baixe o áudio e o arquivo "Quem falou".';
+        + '. Para mandar para a IA, baixe a gravação e o arquivo "Quem falou".';
       const list = $('#recordings-list');
       if (!res.recordings.length) {
         return list.replaceChildren(el('li', { class: 'muted recordings-empty' }, 'Nenhuma gravação ainda. Numa sala, clique em "Gravar".'));
@@ -2903,6 +2935,7 @@
 
   function recordingItem(r) {
     const ready = r.status === 'ready';
+    const video = recordingKindOf(r) === 'video';
     const others = r.participants.filter((id) => id !== r.startedBy).map(userName);
     const meta = [
       ready ? fmtClock(r.durationMs || 0) : 'gravando agora…',
@@ -2912,8 +2945,8 @@
     ].filter(Boolean).join(' · ');
     const button = (label, onclick, extra = {}) => el('button', { type: 'button', class: 'btn', onclick, ...extra }, label);
     const actions = ready ? [
-      button('Ouvir', (e) => playRecording(r, e.currentTarget)),
-      button('Baixar áudio', (e) => downloadRecording(r, e.currentTarget), { class: 'btn btn-primary' }),
+      button(video ? 'Assistir' : 'Ouvir', (e) => playRecording(r, e.currentTarget)),
+      button(video ? 'Baixar vídeo' : 'Baixar áudio', () => downloadRecording(r), { class: 'btn btn-primary' }),
       r.hasSpeech ? button('Quem falou (.txt)', (e) => downloadSpeech(r, e.currentTarget),
         { title: 'Texto com quem falou em cada trecho: envie junto do áudio para a IA saber de quem é cada voz' }) : null,
       r.startedBy === state.me.id ? el('button', {
@@ -2922,24 +2955,12 @@
       }, svg(ICONS.trash)) : null,
     ] : [];
     return el('li', { class: 'recording-item' },
-      el('div', { class: 'recording-head' }, el('strong', {}, r.channelName), el('span', { class: 'muted' }, fmtTime(r.startedAt))),
+      el('div', { class: 'recording-head' },
+        el('span', { class: `recording-kind ${video ? 'video' : ''}` }, video ? 'Vídeo' : 'Áudio'),
+        el('strong', {}, r.channelName), el('span', { class: 'muted' }, fmtTime(r.startedAt))),
       el('div', { class: 'recording-meta muted' }, meta),
       actions.length ? el('div', { class: 'recording-actions' }, actions) : null,
-      recordingPlayers.get(r.id)?.audio || null);
-  }
-
-  function recordingBlob(r) {
-    let request = recordingBlobs.get(r.id);
-    if (!request) {
-      request = fetch(`/api/recordings/${encodeURIComponent(r.id)}/file`, { headers: { Authorization: `Bearer ${state.token}` } })
-        .then(async (response) => {
-          if (!response.ok) throw new Error((await response.json().catch(() => ({}))).error || 'Não foi possível baixar a gravação.');
-          return response.blob();
-        });
-      request.catch(() => recordingBlobs.delete(r.id));
-      recordingBlobs.set(r.id, request);
-    }
-    return request;
+      recordingPlayers.get(r.id) || null);
   }
 
   async function busy(button, label, fn) {
@@ -2964,27 +2985,27 @@
   function recordingFileName(r) {
     const d = new Date(r.startedAt);
     const room = normalize(r.channelName).replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'sala';
-    return `gravacao-${room}-${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}-${pad2(d.getHours())}h${pad2(d.getMinutes())}`;
+    return `gravacao-${recordingKindOf(r) === 'video' ? 'video' : 'audio'}-${room}-${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())}-${pad2(d.getHours())}h${pad2(d.getMinutes())}`;
   }
 
+  /** Toca direto do servidor (link assinado), que entrega aos poucos e deixa avançar sem baixar tudo. */
   function playRecording(r, button) {
     const existing = recordingPlayers.get(r.id);
-    if (existing) { existing.audio.play().catch(() => {}); return; }
-    busy(button, 'Carregando…', async () => {
-      const blob = await recordingBlob(r);
-      if (!recordingsDialog.open || recordingPlayers.has(r.id)) return;
-      const url = URL.createObjectURL(blob);
-      const audio = el('audio', { controls: true, preload: 'metadata', src: url });
-      recordingPlayers.set(r.id, { audio, url });
-      button.closest('.recording-item')?.append(audio);
-      audio.play().catch(() => {});
-    });
+    if (existing) { existing.play().catch(() => {}); return; }
+    const video = recordingKindOf(r) === 'video';
+    const player = el(video ? 'video' : 'audio', { controls: true, playsinline: video, preload: 'metadata', src: r.url });
+    player.addEventListener('error', () => toast('Não foi possível tocar a gravação. Feche e abra a lista de novo.', 'error'));
+    recordingPlayers.set(r.id, player);
+    button.closest('.recording-item')?.append(player);
+    player.play().catch(() => {});
   }
 
-  function downloadRecording(r, button) {
-    busy(button, 'Baixando…', async () => {
-      saveFile(await recordingBlob(r), `${recordingFileName(r)}.${RECORDING_EXT[r.mimeType] || 'webm'}`);
-    });
+  /** O navegador baixa direto para o disco (sem passar pela memória da página), com o nome do arquivo certo. */
+  function downloadRecording(r) {
+    const link = el('a', { href: r.downloadUrl });
+    document.body.append(link);
+    link.click();
+    link.remove();
   }
 
   function downloadSpeech(r, button) {
