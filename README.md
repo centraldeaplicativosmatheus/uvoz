@@ -17,6 +17,7 @@ Plataforma de comunicação interna com:
 - **Supressão de ruído com IA**: remove ventilador, ar-condicionado, teclado, zumbido e barulho de fundo do seu
   microfone antes de enviar (botão **Ruído** ou `Ctrl+B`; ligada por padrão e lembrada pelo navegador).
 - **Compartilhamento de tela** (com áudio do sistema/aba quando o navegador permite). A tela compartilhada ganha destaque automaticamente.
+- **Gravação das chamadas**: botões **Gravar áudio** e **Gravar vídeo** na sala, para mandar para a IA depois; todos na sala veem o aviso e as gravações ficam em **Gravações**, no topo da sala (veja "Gravação das chamadas").
 - **Presença**: membros online/offline ("visto há…"), em qual sala cada um está, ícones de câmera, microfone mudo e selo "AO VIVO".
 - Criação e exclusão de canais e salas, modo foco e tela cheia por participante, atalhos `Ctrl+D` (microfone), `Ctrl+E` (câmera), `Ctrl+B` (supressão de ruído) e `↑` (editar sua última mensagem), layout adaptável para desktop, notebooks, tablets, celulares e telas baixas.
 
@@ -105,6 +106,12 @@ Acesse http://localhost:3000, clique em **Criar conta** e use o código de acess
 | `SUPPORT_TEAM_NAME` | `Suporte Unicopag` | Nome da equipe mostrado ao cliente nos avisos de resposta |
 | `LEADS_HOURS` | igual a `SUPPORT_HOURS` | Horário de atendimento dos leads do site, no mesmo formato. Vazio = sempre aberto |
 | `LEADS_TEAM_NAME` | `Equipe Unicopag` | Nome da equipe no chat do site |
+| `RECORDING_RETENTION_DAYS` | `30` | Dias que as gravações **de áudio** ficam guardadas; depois são apagadas sozinhas. `0` = até alguém excluir |
+| `RECORDING_VIDEO_RETENTION_DAYS` | `7` | Dias que as gravações **de vídeo** ficam guardadas (no R2 ou no banco). `0` = até alguém excluir |
+| `R2_ENDPOINT` / `R2_BUCKET` | vazio | Cloudflare R2 para os vídeos das gravações: endpoint S3 (`https://<conta>.r2.cloudflarestorage.com`) e bucket. Sem R2, os vídeos ficam no MySQL |
+| `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` | vazio | Chave de API do R2 com leitura e escrita **só nesse bucket** |
+| `R2_PREFIX` | `uvoz/gravacoes` | Pasta dos vídeos dentro do bucket |
+| `RECORDING_MAX_MINUTES` | `240` | Duração máxima de uma gravação; ao chegar nela, a gravação é encerrada e salva |
 
 Veja `.env.example`.
 
@@ -248,6 +255,65 @@ Para rodar em desenvolvimento:
 cd desktop && npm install && npm start
 ```
 
+## Gravação das chamadas
+
+Numa sala de voz há dois botões, para gravar a chamada e mandar para a IA depois (resumo, ata, transcrição):
+
+- **Gravar áudio**: um único áudio com o microfone de quem grava e tudo o que ele ouve na chamada — as vozes dos
+  outros e o som das telas compartilhadas. O microfone entra já com a supressão de ruído, então o áudio chega
+  limpo para a IA.
+- **Gravar vídeo**: a chamada como aparece na tela (câmeras, telas compartilhadas, nome de cada um, foto de quem
+  está sem câmera e contorno verde em quem fala), em 1280×720 a 15 quadros por segundo, com o mesmo áudio. Com
+  tela compartilhada, ela fica grande e as pessoas numa coluna ao lado. Exige mais do computador de quem grava.
+- **Aviso para todos**: enquanto grava, a sala mostra "Gravando áudio" ou "Gravando vídeo" com o tempo e quem
+  gravou, a sala ganha o selo **REC** na lista e quem entra é avisado. **Qualquer pessoa na sala pode parar** a
+  gravação (botão vermelho **Gravando**). Abas abertas com uma versão do UVoz anterior à gravação recebem um aviso para recarregar a página.
+- **Quem acessa**: só quem estava na sala em algum momento da gravação. Em **Gravações** (botão no topo de
+  qualquer sala) cada um vê as suas: **Ouvir**/**Assistir**, **Baixar áudio**/**Baixar vídeo** e **Quem falou
+  (.txt)**. Só quem gravou pode excluir. A reprodução e o download saem direto do servidor, aos poucos (dá para
+  avançar o vídeo sem baixar tudo), por links que valem 12 horas só para quem abriu a lista.
+- **Quem falou (.txt)**: participantes e a lista de trechos com quem estava falando em cada um (vinda do detector
+  de fala da chamada). Envie esse texto junto do áudio para a IA saber de quem é cada voz.
+- **Formato**: WebM, com a duração gravada no cabeçalho. Áudio: Opus mono a 32 kbps (cerca de 15 MB por hora).
+  Vídeo: VP8 a ~800 kbps com o mesmo áudio (cerca de 400 MB por hora). É aceito diretamente por serviços de
+  transcrição como o Whisper; se algum serviço pedir MP3 ou MP4, converta com
+  `ffmpeg -i gravacao.webm gravacao.mp3` (ou `gravacao.mp4`). No Safari, o áudio sai em `.m4a`.
+- **Como é salvo**: o navegador de quem grava envia um pedaço a cada 10 segundos para o servidor.
+  - *Áudio*: fica no MySQL (tabelas `recordings`, `recording_chunks` e `recording_participants`), que é leve e
+    entra nos backups.
+  - *Vídeo*: vai para o **Cloudflare R2** (`R2_*` no `.env`). Os pedaços passam pelo MySQL e, a cada 8 MB, sobem
+    para o R2 como uma parte de um envio em partes e saem do banco; no fim, o R2 junta tudo em
+    `uvoz/gravacoes/AAAA/MM/<id>.webm`. Ouvir, assistir e baixar saem direto do R2, por um link que vale 1 hora.
+    Sem R2 configurado, o vídeo fica no MySQL como o áudio (e pesa no banco e nos backups). Uma queda de rede ou um deploy no meio da chamada não interrompe a gravação: o navegador
+  reenvia o que faltou e retoma sozinho ao reconectar. Se a aba for fechada sem parar, perde-se no máximo o último
+  pedaço e o servidor encerra a gravação sozinho em até 4 minutos.
+- **Limites**: uma gravação por sala, até `RECORDING_MAX_MINUTES` (padrão: 4 horas) e no máximo 400 MB (áudio) ou
+  3 GB (vídeo); ao chegar no limite, a gravação é encerrada e salva.
+- **Apagadas sozinhas**: áudios depois de `RECORDING_RETENTION_DAYS` (padrão: 30 dias) e vídeos depois de
+  `RECORDING_VIDEO_RETENTION_DAYS` (padrão: 7 dias), do banco e do R2. A lista mostra a data em que cada uma será
+  apagada; baixe antes o que precisar guardar.
+
+### Vídeos no Cloudflare R2
+
+1. No painel da Cloudflare (a conta que já tem o R2 dos backups): **R2 → Create bucket**, por exemplo
+   `uvoz-gravacoes`.
+2. **R2 → Manage API tokens → Create API token**: permissão **Object Read & Write**, aplicada **só ao bucket
+   `uvoz-gravacoes`** (não reaproveite a chave dos backups: ela dá acesso aos dumps de todos os bancos). Guarde o
+   Access Key ID, o Secret Access Key e o endpoint S3 (`https://<conta>.r2.cloudflarestorage.com`).
+3. Na Forge, em **Environment** do site, acrescente e salve:
+   ```
+   R2_ENDPOINT=https://<conta>.r2.cloudflarestorage.com
+   R2_BUCKET=uvoz-gravacoes
+   R2_ACCESS_KEY_ID=...
+   R2_SECRET_ACCESS_KEY=...
+   ```
+4. **Deploy Now** (o processo precisa reiniciar para ler o `.env`). No log do processo aparece
+   `gravações: vídeos no R2 (bucket uvoz-gravacoes)`.
+
+Opcional, como segurança extra: em **R2 → uvoz-gravacoes → Settings → Object lifecycle rules**, uma regra que
+apaga objetos com o prefixo `uvoz/gravacoes/` depois de alguns dias a mais que `RECORDING_VIDEO_RETENTION_DAYS`
+(o UVoz já apaga sozinho; a regra só cobre o caso de algo ficar para trás).
+
 ## Suporte a clientes (widget)
 
 Um chat de suporte, no visual do painel da Unicopag, que se instala nas aplicações da empresa. O cliente logado
@@ -387,6 +453,8 @@ lib/db.js          Conexão MySQL e migrações do esquema
 lib/auth.js        Senhas (scrypt), sessões e limite de tentativas
 lib/store.js       Consultas: usuários, canais, mensagens, DMs, menções, não lidas
 lib/support.js     Suporte e leads: token do cliente, chave do visitante, horário, aplicações, contatos e conversas
+lib/recordings.js  Gravações das salas (áudio e vídeo): pedaços do arquivo, participantes, linha do tempo de quem falou e duração do WebM
+lib/r2.js          Cliente mínimo do Cloudflare R2 (S3 com assinatura SigV4): envio em partes, links temporários, exclusão
 lib/env.js         Leitura do .env
 scripts/           Administração (redefinir senha, remover conta, quem atende suporte e leads, aplicações e sites)
 deploy/coturn/     Instalação do servidor TURN
@@ -397,7 +465,7 @@ public/app.js      Interface: login, canais, DMs, menções, chat, palco de víd
 public/manifest.webmanifest, public/icons/   App instalável (PWA)
 public/widget/     Widget de suporte e do site: loader.js (instalador), frame.html + widget.css + widget.js (chat), página de teste
 desktop/           App para Windows (Electron): janela, bandeja, atalho global, seletor de tela
-public/rtc.js      WebRTC: conexões P2P (perfect negotiation), recuperação automática, supressão de ruído, detector de fala
+public/rtc.js      WebRTC: conexões P2P (perfect negotiation), recuperação automática, supressão de ruído, detector de fala, gravação
 ```
 
 ## Próximos passos sugeridos
