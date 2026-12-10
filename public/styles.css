@@ -74,6 +74,13 @@ label input:focus { box-shadow: 0 0 0 2px var(--brand); }
 .forgot-password { justify-self: start; border: 0; padding: 4px 0; background: transparent; color: var(--text-3); font-size: 13px; cursor: pointer; }
 .forgot-password:hover { color: var(--text); text-decoration: underline; }
 .forgot-password-dialog form { gap: 14px; }
+.dialog-text { margin: 0; color: var(--text-2); font-size: 14px; line-height: 1.45; }
+.reset-accounts { display: grid; gap: 6px; }
+.reset-accounts button { text-align: left; border: 0; border-radius: 6px; padding: 10px 12px; background: var(--bg-rail); color: var(--text); cursor: pointer; font-size: 14px; }
+.reset-accounts button:hover, .reset-accounts button.selected { box-shadow: 0 0 0 2px var(--brand); }
+.reset-accounts small { color: var(--text-3); margin-left: 6px; }
+.check-row { display: flex; align-items: center; gap: 8px; text-transform: none; font-weight: 400; font-size: 14px; cursor: pointer; }
+.check-row input { width: 16px; height: 16px; padding: 0; }
 
 /* ---------- Layout ---------- */
 .app {

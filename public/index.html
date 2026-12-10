@@ -59,27 +59,49 @@
 
   <dialog id="forgot-password-dialog" class="dialog forgot-password-dialog">
     <form id="forgot-password-form" method="dialog">
-      <h3>Redefinir senha</h3>
-      <label>
-        <span>Usuário UVoz</span>
-        <input id="forgot-password-username" maxlength="32" required autocomplete="username" placeholder="seu.usuario" />
+      <h3>Criar nova senha</h3>
+      <p id="forgot-password-intro" class="dialog-text">Digite seu nome e escolha uma senha nova. Você já entra em seguida.</p>
+      <label id="forgot-password-login-wrap">
+        <span>Seu nome <small>(ou usuário, ou email)</small></span>
+        <input id="forgot-password-login" maxlength="255" autocomplete="username" spellcheck="false" placeholder="Ex.: Alan Silva" />
       </label>
-      <label>
-        <span>Código mestre</span>
-        <input id="forgot-password-master-code" type="password" maxlength="200" required autocomplete="off" />
+      <div id="forgot-password-accounts" class="reset-accounts" hidden></div>
+      <label id="forgot-password-new-wrap">
+        <span>Nova senha <small>(mínimo de 8 caracteres)</small></span>
+        <input id="forgot-password-new" type="password" minlength="8" maxlength="200" autocomplete="new-password" />
       </label>
-      <label>
-        <span>Nova senha</span>
-        <input id="forgot-password-password" type="password" minlength="8" maxlength="200" required autocomplete="new-password" />
+      <label id="forgot-password-show-wrap" class="check-row">
+        <input id="forgot-password-show" type="checkbox" />
+        <span>Mostrar senha</span>
       </label>
-      <label>
-        <span>Confirmar nova senha</span>
-        <input id="forgot-password-confirmation" type="password" minlength="8" maxlength="200" required autocomplete="new-password" />
+      <label id="forgot-password-code-wrap" hidden>
+        <span>Código de acesso da empresa <small>(o mesmo usado para criar a conta)</small></span>
+        <input id="forgot-password-code" type="password" maxlength="200" autocomplete="off" />
       </label>
       <p id="forgot-password-message" class="login-error" role="alert"></p>
       <div class="dialog-actions">
         <button type="button" id="cancel-forgot-password" class="btn">Cancelar</button>
-        <button type="submit" id="confirm-forgot-password" class="btn btn-primary">Confirmar</button>
+        <button type="submit" id="confirm-forgot-password" class="btn btn-primary">Salvar e entrar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="reset-password-dialog" class="dialog forgot-password-dialog">
+    <form id="reset-password-form" method="dialog">
+      <h3>Criar nova senha</h3>
+      <p id="reset-password-intro" class="dialog-text">Conferindo o link…</p>
+      <label id="reset-password-field" hidden>
+        <span>Nova senha <small>(mínimo de 8 caracteres)</small></span>
+        <input id="reset-password-input" type="password" minlength="8" maxlength="200" autocomplete="new-password" />
+      </label>
+      <label id="reset-password-show-wrap" class="check-row" hidden>
+        <input id="reset-password-show" type="checkbox" />
+        <span>Mostrar senha</span>
+      </label>
+      <p id="reset-password-message" class="login-error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="cancel-reset-password" class="btn">Fechar</button>
+        <button type="submit" id="confirm-reset-password" class="btn btn-primary" hidden>Salvar e entrar</button>
       </div>
     </form>
   </dialog>
