@@ -469,8 +469,10 @@
   }
   document.querySelectorAll('.auth-tabs button').forEach((b) => b.addEventListener('click', () => setAuthMode(b.dataset.mode)));
 
+  let authConfig = { requiresAccessCode: false, selfServiceReset: true };
   fetch('/api/config').then((r) => r.json()).then((cfg) => {
     if (!cfg.requiresAccessCode) $('#auth-code-wrap').remove();
+    authConfig = cfg;
   }).catch(() => {});
 
   $('#auth-form').addEventListener('submit', async (e) => {
@@ -503,65 +505,82 @@
     }
   });
 
-  // Esqueci minha senha: o administrador gera um link de uso único (com o código mestre) e envia para a pessoa.
+  // Esqueci minha senha: a pessoa digita o nome e a senha nova e já entra (mesma exigência do cadastro).
   const forgotPasswordDialog = $('#forgot-password-dialog');
   const forgotPasswordMessage = $('#forgot-password-message');
-  const forgotPasswordResult = $('#forgot-password-result');
+  const forgotPasswordAccounts = $('#forgot-password-accounts');
+  const forgotPasswordNew = $('#forgot-password-new');
+  let forgotPasswordUsername = null; // conta escolhida quando o nome digitado serve para mais de uma
   function clearForgotPassword() {
-    $('#forgot-password-username').value = '';
-    $('#forgot-password-master-code').value = '';
-    $('#forgot-password-link').value = '';
-    forgotPasswordResult.hidden = true;
+    for (const id of ['forgot-password-login', 'forgot-password-new', 'forgot-password-code']) $(`#${id}`).value = '';
+    $('#forgot-password-show').checked = false;
+    forgotPasswordNew.type = 'password';
+    forgotPasswordUsername = null;
+    forgotPasswordAccounts.hidden = true;
+    forgotPasswordAccounts.replaceChildren();
     forgotPasswordMessage.textContent = '';
-    $('#forgot-password-admin').open = false;
   }
   $('#forgot-password').addEventListener('click', () => {
     clearForgotPassword();
+    const open = authConfig.selfServiceReset !== false;
+    $('#forgot-password-intro').textContent = open
+      ? 'Digite seu nome e escolha uma senha nova. Você já entra em seguida.'
+      : 'Peça um link de redefinição ao administrador do UVoz. Ao abrir o link, você escolhe a senha nova e já entra.';
+    for (const id of ['forgot-password-login-wrap', 'forgot-password-new-wrap', 'forgot-password-show-wrap', 'confirm-forgot-password']) $(`#${id}`).hidden = !open;
+    $('#forgot-password-code-wrap').hidden = !open || !authConfig.requiresAccessCode;
+    const typed = $('#auth-username').value.trim();
+    if (typed) $('#forgot-password-login').value = typed;
     forgotPasswordDialog.showModal();
   });
   $('#cancel-forgot-password').addEventListener('click', () => forgotPasswordDialog.close());
   forgotPasswordDialog.addEventListener('close', clearForgotPassword);
-  $('#forgot-password-form').addEventListener('submit', async (e) => {
-    e.preventDefault();
-    const username = $('#forgot-password-username').value.trim();
-    const masterCode = $('#forgot-password-master-code').value;
-    forgotPasswordResult.hidden = true;
-    if (!username || !masterCode) {
-      forgotPasswordMessage.textContent = 'Informe o usuário e o código mestre.';
-      return;
-    }
+  $('#forgot-password-show').addEventListener('change', (e) => {
+    forgotPasswordNew.type = e.target.checked ? 'text' : 'password';
+  });
+  $('#forgot-password-login').addEventListener('input', () => {
+    forgotPasswordUsername = null;
+    forgotPasswordAccounts.hidden = true;
+  });
+  async function submitForgotPassword() {
+    const login = forgotPasswordUsername || $('#forgot-password-login').value.trim();
+    const password = forgotPasswordNew.value;
+    if (!login) { forgotPasswordMessage.textContent = 'Digite seu nome, usuário ou email.'; return; }
+    if (password.length < 8) { forgotPasswordMessage.textContent = 'A senha deve ter pelo menos 8 caracteres.'; return; }
     const button = $('#confirm-forgot-password');
     button.disabled = true;
     forgotPasswordMessage.textContent = '';
     try {
-      const response = await fetch('/api/password-reset/link', {
+      const response = await fetch('/api/password-reset/self', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, masterCode }),
+        body: JSON.stringify({ login, password, accessCode: $('#forgot-password-code').value }),
       });
       const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(result.error || 'Não foi possível gerar o link.');
-      $('#forgot-password-link').value = `${location.origin}/#redefinir=${result.token}`;
-      $('#forgot-password-result-text').textContent =
-        `Envie este link para ${result.displayName} (@${result.username}). Ele vale por ${result.expiresInHours} horas e só pode ser usado uma vez.`;
-      $('#forgot-password-master-code').value = '';
-      forgotPasswordResult.hidden = false;
-      $('#forgot-password-link').select();
+      if (response.status === 409 && result.accounts) {
+        forgotPasswordAccounts.replaceChildren(...result.accounts.map((account) => el('button', {
+          type: 'button',
+          onclick: () => { forgotPasswordUsername = account.username; submitForgotPassword(); },
+        }, account.displayName, el('small', {}, `@${account.username}`))));
+        forgotPasswordAccounts.hidden = false;
+        forgotPasswordMessage.textContent = result.error;
+        return;
+      }
+      if (!response.ok) throw new Error(result.error || 'Não foi possível salvar a senha.');
+      forgotPasswordDialog.close();
+      storage.set('uvoz:token', result.token);
+      $('#login-error').textContent = '';
+      $('#auth-username').value = result.user.username;
+      toast(`Senha alterada. Seu usuário é @${result.user.username}.`);
+      connect(result.token);
     } catch (err) {
-      forgotPasswordMessage.textContent = err.message || 'Não foi possível gerar o link.';
+      forgotPasswordMessage.textContent = err.message || 'Não foi possível salvar a senha.';
     } finally {
       button.disabled = false;
     }
-  });
-  $('#copy-forgot-password-link').addEventListener('click', async () => {
-    const input = $('#forgot-password-link');
-    try {
-      await navigator.clipboard.writeText(input.value);
-    } catch {
-      input.select();
-      document.execCommand('copy');
-    }
-    toast('Link copiado.');
+  }
+  $('#forgot-password-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitForgotPassword();
   });
 
   // Link de redefinição (/#redefinir=TOKEN): a pessoa escolhe a senha nova e já entra.
