@@ -65,6 +65,8 @@ const ATTACHMENT_TYPES = {
 };
 const RESERVED_USERNAMES = new Set(['todos', 'everyone', 'here', 'aqui', 'admin', 'sistema', 'uvoz']);
 const PASSWORD_RESET_MASTER_CODE = String(process.env.PASSWORD_RESET_MASTER_CODE || '');
+// Redefinição automática na tela de login (mesma exigência do cadastro: o código de acesso, se houver). 0 = desligada.
+const PASSWORD_RESET_SELF_SERVICE = !/^(0|false|off|nao|não)$/i.test(String(process.env.PASSWORD_RESET_SELF_SERVICE || '').trim());
 
 // Suporte a clientes (widget)
 const SUPPORT_HOURS = parseHours(process.env.SUPPORT_HOURS, process.env.SUPPORT_TIMEZONE || 'America/Sao_Paulo');
@@ -345,7 +347,7 @@ app.get('/health', asyncRoute(async (_req, res) => {
   res.json({ ok: true, online: userSockets.size, db: 'ok' });
 }));
 
-app.get('/api/config', (_req, res) => res.json({ requiresAccessCode: !!ACCESS_CODE }));
+app.get('/api/config', (_req, res) => res.json({ requiresAccessCode: !!ACCESS_CODE, selfServiceReset: PASSWORD_RESET_SELF_SERVICE }));
 
 app.post('/api/register', asyncRoute(async (req, res) => {
   const ip = clientIp(req);
@@ -411,6 +413,62 @@ const sameSecret = (a, b) => {
   const [ha, hb] = [a, b].map((value) => crypto.createHash('sha256').update(String(value)).digest());
   return crypto.timingSafeEqual(ha, hb);
 };
+
+// Redefinição automática: a pessoa informa o nome (ou usuário/email) e a senha nova, com a mesma
+// exigência do cadastro (código de acesso da empresa, quando configurado), e já entra.
+const selfResetByIp = new auth.RateLimiter(10, 60 * 60 * 1000);
+const plainText = (value) => String(value || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+async function findAccountsForReset(login) {
+  const typed = String(login || '').trim().toLowerCase().replace(/^@/, '');
+  if (store.usernames.has(typed)) return [store.users.get(store.usernames.get(typed))];
+  if (typed.includes('@')) {
+    const row = await store.findUserByEmail(typed);
+    return row ? [store.users.get(row.id)].filter(Boolean) : [];
+  }
+  const wanted = plainText(login);
+  if (wanted.length < 2) return [];
+  const all = [...store.users.values()];
+  const exact = all.filter((u) => plainText(u.displayName) === wanted);
+  if (exact.length) return exact;
+  const words = wanted.split(' ');
+  return all.filter((u) => {
+    const name = ` ${plainText(u.displayName)} ${plainText(u.username).replace(/[._-]+/g, ' ')}`;
+    return words.every((word) => name.includes(` ${word}`));
+  });
+}
+
+app.post('/api/password-reset/self', asyncRoute(async (req, res) => {
+  const ip = clientIp(req);
+  if (!PASSWORD_RESET_SELF_SERVICE) return res.status(403).json({ error: 'Peça um link de redefinição ao administrador do UVoz.' });
+  if (selfResetByIp.blocked(ip)) return res.status(429).json({ error: 'Muitas tentativas. Aguarde um pouco antes de tentar de novo.' });
+  const login = String(req.body?.login || '').slice(0, 255);
+  const password = String(req.body?.password || '');
+  if (!login.trim()) return res.status(400).json({ error: 'Digite seu nome, usuário ou email.' });
+  if (password.length < 8 || password.length > 200) return res.status(400).json({ error: 'A senha deve ter pelo menos 8 caracteres.' });
+  if (ACCESS_CODE && !sameSecret(req.body?.accessCode || '', ACCESS_CODE)) {
+    selfResetByIp.hit(ip);
+    return res.status(403).json({ error: 'Código de acesso da empresa incorreto.' });
+  }
+  const matches = await findAccountsForReset(login);
+  if (!matches.length) {
+    selfResetByIp.hit(ip);
+    return res.status(404).json({ error: 'Não encontramos uma conta com esse nome. Tente o nome que aparece para os colegas, seu usuário ou seu email.' });
+  }
+  if (matches.length > 1) {
+    return res.status(409).json({
+      error: 'Encontramos mais de uma conta. Qual é a sua?',
+      accounts: matches.slice(0, 8).map((u) => ({ username: u.username, displayName: u.displayName })),
+    });
+  }
+  const user = matches[0];
+  selfResetByIp.hit(ip);
+  await store.resetPassword(user.id, await auth.hashPassword(password));
+  loginByUser.reset(`u:${user.username}`);
+  console.log(`[uvoz] senha redefinida na tela de login: @${user.username} (ip ${ip})`);
+  const token = await auth.createSession(pool, user.id, req.headers['user-agent']);
+  res.json({ token, user });
+}));
 
 app.post('/api/password-reset/link', asyncRoute(async (req, res) => {
   const ip = clientIp(req);
