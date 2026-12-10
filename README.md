@@ -9,7 +9,7 @@ Plataforma de comunicação interna com:
 - **Suporte a clientes**: widget de chat para as aplicações da Unicopag; as conversas chegam na seção "Atendimento", com a fila visível para toda a equipe (veja "Suporte a clientes (widget)").
 - **Central de Ajuda**: os tutoriais de integração com as plataformas parceiras (antes no Intercom) ficam em `/ajuda`, página pública com busca e um endereço por tutorial (`/ajuda/shopify`, `/ajuda/klaviyo`…); no widget de suporte ela abre dentro do próprio chat (botão **Tutoriais** no topo, atalho na tela de boas-vindas e qualquer link `/ajuda/...` enviado pelo atendente), sem tirar o cliente da conversa. O conteúdo está em `public/ajuda/tutoriais.json` e as imagens em `public/ajuda/img` (o formato está descrito no topo de `public/ajuda/ajuda.js`).
 - **Leads do site**: o mesmo chat na página principal da Unicopag, para visitantes sem conta; quem escreve cai na seção "Leads", dividida entre quem atende (veja "Leads do site").
-- **Redefinição de senha**: usuários podem redefinir a senha informando o nome de usuário e um código mestre configurado no servidor.
+- **Redefinição de senha**: em "Esqueci minha senha" a pessoa digita o nome (ou usuário/email) e a senha nova e já entra; a exigência é a mesma do cadastro (o código de acesso da empresa, quando configurado). O administrador também pode gerar um link de uso único.
 - **Respostas**: responda a qualquer mensagem, inclusive às que contêm somente anexos; a conversa mostra uma prévia da mensagem original junto da resposta.
 - **Menções**: `@usuario`, `@todos`/`@everyone` com autocompletar (setas + Enter/Tab), destaque da mensagem e contador vermelho de menções no canal.
 - **Não lidas e notificações**: canal em negrito, divisor "Novas mensagens", total no título da aba e notificação sonora e do navegador para DMs e menções.
@@ -99,7 +99,9 @@ Acesse http://localhost:3000, clique em **Criar conta** e use o código de acess
 | `TURN_TTL_SECONDS` | `43200` | Validade das credenciais TURN (12 h) |
 | `DATA_FILE` | `./data/db.json` | Arquivo da versão antiga, importado uma única vez se existir |
 | `UPLOAD_DIR` | `./data/uploads` | Pasta local para leitura de anexos legados |
-| `PASSWORD_RESET_MASTER_CODE` | vazio | Código privado exigido para redefinir qualquer senha |
+| `PASSWORD_RESET_MASTER_CODE` | vazio | Código privado da administração para gerar links de redefinição de senha na tela de login. Não compartilhe com os usuários |
+| `PASSWORD_RESET_SELF_SERVICE` | ligado | Redefinição automática na tela de login (pede o `ACCESS_CODE`, se houver). Use `0` para desligar e deixar só os links do administrador |
+| `PUBLIC_URL` | `https://uvoz.on-forge.com` | Endereço usado nos links gerados por `scripts/reset-link.js` |
 | `SUPPORT_HOURS` | vazio | Horário do suporte a clientes: dias (1 = segunda a 7 = domingo) e horas, como `1-5 09:00-18:00`. Vazio = sempre aberto |
 | `SUPPORT_TIMEZONE` | `America/Sao_Paulo` | Fuso horário de `SUPPORT_HOURS` |
 | `SUPPORT_TOPICS` | `Saques,Vendas e cobranças,Minha conta,Outro assunto` | Atalhos de assunto na primeira conversa do widget, separados por vírgula (até 6). Vazio = sem atalhos |
@@ -213,6 +215,18 @@ mexer no original, troque o nome com ``sed 's/`uvoz`/`uvoz_restaurado`/g'`` ante
 ### Administração
 
 Rode na aba **Commands** do site na Forge (diretório `current`):
+
+**Alguém esqueceu a senha?** Na tela de login, a pessoa clica em **Esqueci minha senha**, digita o nome (ou usuário,
+ou email), a senha nova e o código de acesso da empresa, e já entra; as sessões antigas são encerradas e cada troca
+fica no log do servidor (`senha redefinida na tela de login`). Quem conhece o código de acesso consegue trocar a senha
+de qualquer conta: para fechar isso, defina `PASSWORD_RESET_SELF_SERVICE=0` e use links de uso único (valem 24 horas),
+gerados no servidor:
+
+```bash
+node scripts/reset-link.js usuario
+```
+
+Para definir a senha diretamente:
 
 ```bash
 node scripts/reset-password.js usuario NovaSenha123
