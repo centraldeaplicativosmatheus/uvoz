@@ -503,61 +503,141 @@
     }
   });
 
+  // Esqueci minha senha: o administrador gera um link de uso único (com o código mestre) e envia para a pessoa.
   const forgotPasswordDialog = $('#forgot-password-dialog');
-  const forgotPasswordForm = $('#forgot-password-form');
-  const forgotPasswordUsername = $('#forgot-password-username');
-  const forgotPasswordMasterCode = $('#forgot-password-master-code');
-  const forgotPasswordPassword = $('#forgot-password-password');
-  const forgotPasswordConfirmation = $('#forgot-password-confirmation');
   const forgotPasswordMessage = $('#forgot-password-message');
-  $('#forgot-password').addEventListener('click', () => {
-    forgotPasswordUsername.value = '';
-    forgotPasswordMasterCode.value = '';
-    forgotPasswordPassword.value = '';
-    forgotPasswordConfirmation.value = '';
+  const forgotPasswordResult = $('#forgot-password-result');
+  function clearForgotPassword() {
+    $('#forgot-password-username').value = '';
+    $('#forgot-password-master-code').value = '';
+    $('#forgot-password-link').value = '';
+    forgotPasswordResult.hidden = true;
     forgotPasswordMessage.textContent = '';
+    $('#forgot-password-admin').open = false;
+  }
+  $('#forgot-password').addEventListener('click', () => {
+    clearForgotPassword();
     forgotPasswordDialog.showModal();
   });
   $('#cancel-forgot-password').addEventListener('click', () => forgotPasswordDialog.close());
-  forgotPasswordDialog.addEventListener('close', () => {
-    forgotPasswordUsername.value = '';
-    forgotPasswordMasterCode.value = '';
-    forgotPasswordPassword.value = '';
-    forgotPasswordConfirmation.value = '';
-    forgotPasswordMessage.textContent = '';
-  });
-  forgotPasswordForm.addEventListener('submit', async (e) => {
+  forgotPasswordDialog.addEventListener('close', clearForgotPassword);
+  $('#forgot-password-form').addEventListener('submit', async (e) => {
     e.preventDefault();
-    const username = forgotPasswordUsername.value.trim().toLowerCase();
-    const masterCode = forgotPasswordMasterCode.value;
-    const password = forgotPasswordPassword.value;
-    const confirmation = forgotPasswordConfirmation.value;
+    const username = $('#forgot-password-username').value.trim();
+    const masterCode = $('#forgot-password-master-code').value;
+    forgotPasswordResult.hidden = true;
     if (!username || !masterCode) {
       forgotPasswordMessage.textContent = 'Informe o usuário e o código mestre.';
-      return;
-    }
-    if (password !== confirmation) {
-      forgotPasswordMessage.textContent = 'As duas senhas devem ser iguais.';
       return;
     }
     const button = $('#confirm-forgot-password');
     button.disabled = true;
     forgotPasswordMessage.textContent = '';
     try {
-      const response = await fetch('/api/password-reset/confirm', {
+      const response = await fetch('/api/password-reset/link', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ username, masterCode, password, confirmation }),
+        body: JSON.stringify({ username, masterCode }),
       });
       const result = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(result.error || 'Não foi possível solicitar a redefinição.');
-      forgotPasswordDialog.close();
-      toast(result.message || 'Senha redefinida com sucesso.');
+      if (!response.ok) throw new Error(result.error || 'Não foi possível gerar o link.');
+      $('#forgot-password-link').value = `${location.origin}/#redefinir=${result.token}`;
+      $('#forgot-password-result-text').textContent =
+        `Envie este link para ${result.displayName} (@${result.username}). Ele vale por ${result.expiresInHours} horas e só pode ser usado uma vez.`;
+      $('#forgot-password-master-code').value = '';
+      forgotPasswordResult.hidden = false;
+      $('#forgot-password-link').select();
     } catch (err) {
-      forgotPasswordMessage.textContent = err.message || 'Não foi possível redefinir a senha.';
+      forgotPasswordMessage.textContent = err.message || 'Não foi possível gerar o link.';
     } finally {
       button.disabled = false;
     }
+  });
+  $('#copy-forgot-password-link').addEventListener('click', async () => {
+    const input = $('#forgot-password-link');
+    try {
+      await navigator.clipboard.writeText(input.value);
+    } catch {
+      input.select();
+      document.execCommand('copy');
+    }
+    toast('Link copiado.');
+  });
+
+  // Link de redefinição (/#redefinir=TOKEN): a pessoa escolhe a senha nova e já entra.
+  const resetPasswordDialog = $('#reset-password-dialog');
+  const resetPasswordInput = $('#reset-password-input');
+  const resetPasswordMessage = $('#reset-password-message');
+  let resetPasswordToken = null;
+  function resetTokenFromUrl() {
+    const match = /^#redefinir=([\w-]{20,100})$/.exec(location.hash);
+    if (!match) return null;
+    history.replaceState(null, '', location.pathname + location.search);
+    return match[1];
+  }
+  async function openPasswordReset(token) {
+    resetPasswordToken = token;
+    resetPasswordInput.value = '';
+    $('#reset-password-show').checked = false;
+    resetPasswordInput.type = 'password';
+    resetPasswordMessage.textContent = '';
+    $('#reset-password-intro').textContent = 'Conferindo o link…';
+    for (const id of ['reset-password-field', 'reset-password-show-wrap', 'confirm-reset-password']) $(`#${id}`).hidden = true;
+    if (!resetPasswordDialog.open) resetPasswordDialog.showModal();
+    try {
+      const response = await fetch(`/api/password-reset/${encodeURIComponent(token)}`);
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Não foi possível conferir o link.');
+      $('#reset-password-intro').textContent =
+        `Olá, ${result.displayName}! Escolha a nova senha da conta @${result.username}.`;
+      for (const id of ['reset-password-field', 'reset-password-show-wrap', 'confirm-reset-password']) $(`#${id}`).hidden = false;
+      resetPasswordInput.focus();
+    } catch (err) {
+      $('#reset-password-intro').textContent = '';
+      resetPasswordMessage.textContent = err.message || 'Não foi possível conferir o link.';
+    }
+  }
+  $('#reset-password-show').addEventListener('change', (e) => {
+    resetPasswordInput.type = e.target.checked ? 'text' : 'password';
+  });
+  $('#cancel-reset-password').addEventListener('click', () => resetPasswordDialog.close());
+  resetPasswordDialog.addEventListener('close', () => {
+    resetPasswordToken = null;
+    resetPasswordInput.value = '';
+  });
+  $('#reset-password-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const password = resetPasswordInput.value;
+    if (!resetPasswordToken || $('#confirm-reset-password').hidden) return;
+    if (password.length < 8) {
+      resetPasswordMessage.textContent = 'A senha deve ter pelo menos 8 caracteres.';
+      return;
+    }
+    const button = $('#confirm-reset-password');
+    button.disabled = true;
+    resetPasswordMessage.textContent = '';
+    try {
+      const response = await fetch('/api/password-reset/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: resetPasswordToken, password }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Não foi possível salvar a senha.');
+      resetPasswordDialog.close();
+      storage.set('uvoz:token', result.token);
+      $('#login-error').textContent = '';
+      toast('Senha alterada. Bem-vindo de volta!');
+      connect(result.token);
+    } catch (err) {
+      resetPasswordMessage.textContent = err.message || 'Não foi possível salvar a senha.';
+    } finally {
+      button.disabled = false;
+    }
+  });
+  window.addEventListener('hashchange', () => {
+    const token = resetTokenFromUrl();
+    if (token) openPasswordReset(token);
   });
 
   function showLogin(message) {
@@ -2790,5 +2870,11 @@
   // -------------------------------------------------------------------------
   setAuthMode('login');
   const savedToken = storage.get('uvoz:token');
-  if (savedToken) connect(savedToken);
+  const resetToken = resetTokenFromUrl();
+  if (resetToken) {
+    // Link de redefinição: sai da sessão salva neste navegador (pode ser de outra pessoa) e pede a senha nova.
+    storage.del('uvoz:token');
+    showLogin();
+    openPasswordReset(resetToken);
+  } else if (savedToken) connect(savedToken);
 })();
