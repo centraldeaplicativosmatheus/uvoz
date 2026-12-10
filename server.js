@@ -403,29 +403,64 @@ app.post('/api/login', asyncRoute(async (req, res) => {
   res.json({ token, user: store.publicUser(row) });
 }));
 
-const resetPasswordByIp = new auth.RateLimiter(5, 60 * 60 * 1000);
+// Redefinição de senha: quem tem o código mestre (administração) gera um link de uso único
+// e envia para a pessoa; ela abre o link, escolhe a senha nova e já entra.
+const resetLinkByIp = new auth.RateLimiter(10, 60 * 60 * 1000);
+const resetTokenByIp = new auth.RateLimiter(30, 15 * 60 * 1000);
+const sameSecret = (a, b) => {
+  const [ha, hb] = [a, b].map((value) => crypto.createHash('sha256').update(String(value)).digest());
+  return crypto.timingSafeEqual(ha, hb);
+};
 
-app.post('/api/password-reset/confirm', asyncRoute(async (req, res) => {
+app.post('/api/password-reset/link', asyncRoute(async (req, res) => {
   const ip = clientIp(req);
-  if (resetPasswordByIp.blocked(ip)) return res.status(429).json({ error: 'Muitas tentativas. Aguarde antes de tentar novamente.' });
-  resetPasswordByIp.hit(ip);
-  const username = String(req.body?.username || '').trim().toLowerCase();
+  if (resetLinkByIp.blocked(ip)) return res.status(429).json({ error: 'Muitas tentativas. Aguarde antes de tentar novamente.' });
+  const login = String(req.body?.username || '').trim().toLowerCase().replace(/^@/, '').slice(0, 255);
   const masterCode = String(req.body?.masterCode || '');
-  const password = String(req.body?.password || '');
-  const confirmation = String(req.body?.confirmation || '');
-  if (!PASSWORD_RESET_MASTER_CODE) return res.status(503).json({ error: 'A recuperação de senha não está configurada no servidor.' });
-  if (!username || !masterCode) return res.status(400).json({ error: 'Informe o usuário e o código mestre.' });
-  if (masterCode !== PASSWORD_RESET_MASTER_CODE) return res.status(401).json({ error: 'Código mestre incorreto.' });
-  if (!password || password !== confirmation) return res.status(400).json({ error: 'As duas senhas devem ser iguais.' });
-  if (password.length < 8 || password.length > 200) return res.status(400).json({ error: 'A senha deve ter pelo menos 8 caracteres.' });
-  const user = await store.findUserForLogin(username);
-  if (!user) return res.status(404).json({ error: 'Usuário não encontrado.' });
-  if (await auth.verifyPassword(password, user.password_hash)) {
-    return res.status(400).json({ error: 'A nova senha deve ser diferente da senha anterior.' });
+  if (!PASSWORD_RESET_MASTER_CODE) return res.status(503).json({ error: 'A redefinição de senha não está configurada no servidor.' });
+  if (!login || !masterCode) return res.status(400).json({ error: 'Informe o usuário e o código mestre.' });
+  if (!sameSecret(masterCode, PASSWORD_RESET_MASTER_CODE)) {
+    resetLinkByIp.hit(ip);
+    return res.status(401).json({ error: 'Código mestre incorreto.' });
   }
-  const passwordHash = await auth.hashPassword(password);
-  await store.resetPassword(user.id, passwordHash);
-  res.json({ ok: true, message: 'Senha redefinida com sucesso.' });
+  const user = login.includes('@') ? await store.findUserByEmail(login) : await store.findUserForLogin(login);
+  if (!user) return res.status(404).json({ error: 'Usuário não encontrado. Confira o nome de usuário (o que aparece depois do @).' });
+  const token = await store.createPasswordResetToken(user.id);
+  res.json({
+    token,
+    username: user.username,
+    displayName: user.display_name,
+    expiresInHours: Math.round(store.passwordResetTtlMs / 3600000),
+  });
+}));
+
+app.get('/api/password-reset/:token', asyncRoute(async (req, res) => {
+  const ip = clientIp(req);
+  if (resetTokenByIp.blocked(ip)) return res.status(429).json({ error: 'Muitas tentativas. Aguarde um pouco.' });
+  const reset = await store.getPasswordResetUser(req.params.token);
+  const user = reset && store.users.get(reset.userId);
+  if (!user) {
+    resetTokenByIp.hit(ip);
+    return res.status(404).json({ error: 'Este link de redefinição é inválido, já foi usado ou expirou. Peça um novo.' });
+  }
+  res.json({ username: user.username, displayName: user.displayName });
+}));
+
+app.post('/api/password-reset/complete', asyncRoute(async (req, res) => {
+  const ip = clientIp(req);
+  if (resetTokenByIp.blocked(ip)) return res.status(429).json({ error: 'Muitas tentativas. Aguarde um pouco.' });
+  const password = String(req.body?.password || '');
+  if (password.length < 8 || password.length > 200) return res.status(400).json({ error: 'A senha deve ter pelo menos 8 caracteres.' });
+  const reset = await store.getPasswordResetUser(req.body?.token);
+  const user = reset && store.users.get(reset.userId);
+  const done = user && await store.consumePasswordResetToken(reset.tokenHash, reset.userId, await auth.hashPassword(password));
+  if (!done) {
+    resetTokenByIp.hit(ip);
+    return res.status(404).json({ error: 'Este link de redefinição é inválido, já foi usado ou expirou. Peça um novo.' });
+  }
+  loginByUser.reset(`u:${user.username}`);
+  const token = await auth.createSession(pool, user.id, req.headers['user-agent']);
+  res.json({ token, user });
 }));
 
 app.post('/api/profile/email', asyncRoute(async (req, res) => {
