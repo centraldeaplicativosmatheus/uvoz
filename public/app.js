@@ -1101,7 +1101,7 @@
           'aria-label': [c.contact.name, c.app.name, history, owner ? `com ${mine ? 'você' : owner.displayName}` : null,
             openable ? null : 'só quem atende abre a conversa'].filter(Boolean).join(' · '),
           onmouseenter: (e) => schedulePreview(c.id, e.currentTarget),
-          onmouseleave: hidePreview,
+          onmouseleave: leavePreview,
           onfocus: (e) => schedulePreview(c.id, e.currentTarget),
           onblur: hidePreview,
           ...access,
@@ -1149,8 +1149,29 @@
 
   function hidePreview() {
     clearTimeout(previewTimer);
+    clearTimeout(previewLeaveTimer);
     previewFor = null;
     previewPop.hidden = true;
+  }
+
+  // Quem pode apagar mensagens de clientes usa o botão dentro da prévia: ela espera o mouse chegar.
+  let previewLeaveTimer = null;
+  function leavePreview() {
+    if (!state.me?.canDeleteSupport) return hidePreview();
+    clearTimeout(previewTimer);
+    clearTimeout(previewLeaveTimer);
+    previewLeaveTimer = setTimeout(hidePreview, 300);
+  }
+  previewPop.addEventListener('mouseenter', () => clearTimeout(previewLeaveTimer));
+  previewPop.addEventListener('mouseleave', hidePreview);
+
+  /** Linha da fila sob a prévia aberta; a fila pode ter sido redesenhada desde que o mouse chegou. */
+  function previewAnchor(id) {
+    if (previewFor?.id !== id) return null;
+    if (!previewFor.anchor.isConnected) {
+      previewFor.anchor = document.querySelector(`.support-row[data-key="s:${id}"]`) || previewFor.anchor;
+    }
+    return previewFor.anchor.isConnected ? previewFor.anchor : null;
   }
 
   function showPreview(id, anchor) {
@@ -1164,7 +1185,8 @@
         return;
       }
       previewCache.set(id, res);
-      if (previewFor?.id === id && previewFor.anchor.isConnected) renderPreview(state.support.get(id) || conversation, res, previewFor.anchor);
+      const current = previewAnchor(id);
+      if (current) renderPreview(state.support.get(id) || conversation, res, current);
     });
   }
 
@@ -1180,7 +1202,15 @@
       const files = m.files ? `${m.files === 1 ? '📎 1 arquivo' : `📎 ${m.files} arquivos`}` : '';
       if (m.from === 'system') return el('li', { class: 'preview-system' }, m.text);
       return el('li', { class: `preview-msg ${m.from}` },
-        el('div', { class: 'preview-author' }, el('strong', {}, who(m)), el('time', { class: 'muted' }, fmtTime(m.ts))),
+        el('div', { class: 'preview-author' }, el('strong', {}, who(m)), el('time', { class: 'muted' }, fmtTime(m.ts)),
+          m.from === 'contact' && state.me.canDeleteSupport ? el('button', {
+            type: 'button', class: 'icon-btn small danger', title: 'Apagar', 'aria-label': 'Apagar mensagem do cliente',
+            onclick: () => deleteContactMessage(m.id, () => {
+              previewCache.delete(c.id);
+              const current = previewAnchor(c.id);
+              if (current) showPreview(c.id, current);
+            }),
+          }, svg(ICONS.trash)) : null),
         el('div', { class: 'preview-text' }, [m.text, files].filter(Boolean).join(' ')));
     };
     const body = !data ? el('p', { class: 'muted preview-note' }, 'Carregando…')
@@ -1195,6 +1225,7 @@
         el('div', { class: 'preview-title' }, el('strong', {}, c.contact.name), el('small', { class: 'muted' }, meta))),
       body,
       canAnswer(c) ? null : el('p', { class: 'muted preview-note' }, 'Só quem atende abre e responde a conversa.'));
+    previewPop.classList.toggle('interactive', !!state.me.canDeleteSupport);
     previewPop.hidden = false;
     // Ao lado da linha, sem sair da tela; as mensagens mais recentes ficam à vista.
     const rect = anchor.getBoundingClientRect();
@@ -1687,9 +1718,22 @@
   const isGrouped = (prev, m) => prev && prev.author.id === m.author.id && prev.author.name === m.author.name
     && m.ts - prev.ts < 5 * 60 * 1000;
 
+  function deleteContactMessage(id, done) {
+    if (!confirm('Apagar esta mensagem do cliente? Ela some também para o cliente e não pode ser recuperada.')) return;
+    state.socket.emit('message:delete', { id }, (res) => (res?.error ? toast(res.error, 'error') : done?.()));
+  }
+
   function messageActions(m) {
-    // Atendimentos: o cliente já recebeu a mensagem, então não há editar, apagar nem citar.
-    if (m.scope.type === 'support') return null;
+    // Atendimentos: o cliente já recebeu a mensagem, então não há editar, apagar nem citar. Só quem
+    // tem a permissão apaga o que o cliente escreveu.
+    if (m.scope.type === 'support') {
+      if (!m.fromContact || !state.me.canDeleteSupport) return null;
+      return el('div', { class: 'msg-actions' }, el('button', {
+        type: 'button',
+        class: 'icon-btn small danger', title: 'Apagar', 'aria-label': 'Apagar mensagem do cliente',
+        onclick: () => deleteContactMessage(m.id),
+      }, svg(ICONS.trash)));
+    }
     const isMine = m.author.id === state.me.id;
     return el('div', { class: 'msg-actions' },
       isMine && m.text ? el('button', { type: 'button', class: 'icon-btn small', title: 'Editar', 'aria-label': 'Editar mensagem', onclick: () => startEdit(m.id) }, svg(ICONS.edit)) : null,

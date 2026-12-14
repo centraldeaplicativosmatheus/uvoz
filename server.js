@@ -863,17 +863,38 @@ io.on('connection', async (socket) => {
 
   on('message:delete', async (p) => {
     const found = await store.getMessage(p.id);
-    if (!found || found.row.author_id !== userId) return { error: 'Você só pode apagar suas mensagens.' };
-    const scope = await resolveScope(found.message.scope, userId);
-    if (!scope) return { error: 'Conversa não encontrada.' };
-    if (scope.type === 'support') return { error: 'Mensagens enviadas a clientes não podem ser apagadas.' };
+    // Mensagem escrita por cliente ou lead: só quem tem a permissão apaga, mesmo sem atender a fila
+    // (a prévia da conversa já é visível para toda a equipe).
+    const fromContact = found?.message.scope.type === 'support' && found.message.fromContact;
+    let scope;
+    if (fromContact) {
+      if (!support.canDeleteContactMessages(userId)) return { error: 'Você não tem permissão para apagar mensagens de clientes.' };
+      const conversation = await support.getConversation(found.message.scope.id);
+      if (!conversation) return { error: 'Conversa não encontrada.' };
+      scope = { type: 'support', id: conversation.id, conversation };
+    } else {
+      if (!found || found.row.author_id !== userId) return { error: 'Você só pode apagar suas mensagens.' };
+      scope = await resolveScope(found.message.scope, userId);
+      if (!scope) return { error: 'Conversa não encontrada.' };
+      if (scope.type === 'support') return { error: 'Mensagens enviadas a clientes não podem ser apagadas.' };
+    }
     const storedFiles = await store.deleteMessage(found.message.id);
     for (const storageName of storedFiles) {
       await fs.promises.unlink(path.join(UPLOAD_DIR, storageName)).catch((err) => {
         if (err.code !== 'ENOENT') console.error('[uvoz] erro removendo anexo:', err);
       });
     }
-    emitToScope(scope, 'message:deleted', { id: found.message.id, scope: found.message.scope });
+    const payload = { id: found.message.id, scope: found.message.scope };
+    if (fromContact) {
+      const { conversation } = scope;
+      console.log(`[uvoz] ${me.username} apagou a mensagem ${payload.id} de "${conversation.contact.name}" (atendimento ${conversation.id})`);
+      // Quem apagou pode não atender a fila: recebe a confirmação na própria sala.
+      io.to([...conversationRooms(conversation), `user:${userId}`]).emit('message:deleted', payload);
+      widget.to(roomOfConversation(conversation)).emit('message:deleted', { id: payload.id });
+      emitSupportUpsert(conversation); // descarta a prévia que a equipe tem em cache
+    } else {
+      emitToScope(scope, 'message:deleted', payload);
+    }
     return { ok: true };
   });
 
@@ -1025,7 +1046,7 @@ io.on('connection', async (socket) => {
       store.getUserEmail(userId),
     ]);
     socket.emit('init', {
-      me: { ...me, email: ownEmail, support: isSupportAgent, leads: isLeadAgent },
+      me: { ...me, email: ownEmail, support: isSupportAgent, leads: isLeadAgent, canDeleteSupport: support.canDeleteContactMessages(userId) },
       socketId: socket.id,
       channels: store.listChannels(),
       users: [...store.users.values()].map((u) => ({ ...u, online: isOnline(u.id), lastSeen: store.lastSeenAt.get(u.id) || null })),

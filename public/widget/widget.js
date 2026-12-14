@@ -204,7 +204,7 @@
             // Recusa pelo servidor não dispara a reconexão automática do Socket.io.
             if (!socket.active) retryLater();
           });
-          for (const event of ['init', 'message:new', 'typing', 'team:updated']) {
+          for (const event of ['init', 'message:new', 'message:deleted', 'typing', 'team:updated']) {
             socket.on(event, (payload) => fire(event, payload));
           }
         }).catch(() => fire('fatal', { code: 'CARREGAMENTO' }));
@@ -805,6 +805,11 @@
     }
     transport.on('init', onInit);
     transport.on('message:new', onMessageNew);
+    transport.on('message:deleted', ({ id } = {}) => { // a equipe apagou a mensagem
+      if (!state.messages.some((m) => m.id === id)) return;
+      state.messages = state.messages.filter((m) => m.id !== id);
+      renderMessages();
+    });
     transport.on('typing', onTyping);
     transport.on('team:updated', (team) => { setTeam(team); renderWelcome(); });
     transport.on('status', ({ connected }) => { state.connected = connected; renderBanner(); });

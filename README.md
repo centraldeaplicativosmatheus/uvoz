@@ -291,6 +291,13 @@ escreve pelo widget e a conversa aparece na seção **Atendimento** do UVoz.
    ```bash
    node scripts/support-agent.js kay
    ```
+   Para alguém poder **apagar mensagens escritas por clientes e leads** (ofensas, dados enviados por engano),
+   dê a permissão individual — ela vale mesmo para quem não atende a fila, pelo balão de prévia da conversa:
+   ```bash
+   node scripts/support-agent.js matheus.macedo --apagar            # concede
+   node scripts/support-agent.js matheus.macedo --apagar --remover  # retira
+   ```
+   A mensagem some também no widget do cliente e a exclusão fica registrada no log do servidor.
 2. Cadastre a aplicação e guarde o segredo que o comando mostra (ele fica só no servidor da aplicação):
    ```bash
    node scripts/support-app.js unicopag "Unicopag"
