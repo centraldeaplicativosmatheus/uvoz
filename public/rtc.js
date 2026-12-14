@@ -615,5 +615,273 @@
     }
   }
 
-  window.UVozRTC = { VoiceSession, SpeakingDetector, NoiseSuppressor, preloadNoise: () => { if (NoiseSuppressor.supported()) loadNoiseLib().catch(() => {}); } };
+  /**
+   * Gravação da chamada, só de áudio ou de vídeo com áudio. O áudio mistura num único canal (mono) o microfone de
+   * quem grava e tudo o que ele recebe — as vozes dos outros e o som das telas compartilhadas. O vídeo é a chamada
+   * desenhada como aparece na tela (SceneCanvas). O arquivo sai em pedaços (onData) a cada "timeslice" ms; juntos,
+   * na ordem, formam o arquivo completo.
+   */
+  class CallRecorder {
+    static mimeType(kind = 'audio') {
+      if (!window.MediaRecorder || !MediaRecorder.isTypeSupported) return '';
+      const types = kind === 'video'
+        ? ['video/webm;codecs=vp8,opus', 'video/webm;codecs=vp9,opus', 'video/webm', 'video/mp4']
+        : ['audio/webm;codecs=opus', 'audio/ogg;codecs=opus', 'audio/mp4;codecs=opus', 'audio/mp4'];
+      return types.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+    }
+
+    static supported(kind = 'audio') {
+      if (!(window.AudioContext || window.webkitAudioContext) || !CallRecorder.mimeType(kind)) return false;
+      return kind !== 'video' || !!(window.Worker && HTMLCanvasElement.prototype.captureStream);
+    }
+
+    /** scene: função que devolve os blocos da chamada a desenhar (só no vídeo; ver SceneCanvas). */
+    constructor({ kind = 'audio', scene, onData, onError, timeslice = 10000 }) {
+      this.kind = kind === 'video' ? 'video' : 'audio';
+      this.scene = scene;
+      this.onData = onData;
+      this.onError = onError || (() => {});
+      this.timeslice = timeslice;
+      this.mimeType = CallRecorder.mimeType(this.kind);
+      this.sources = new Map(); // trackId -> MediaStreamAudioSourceNode
+    }
+
+    start(tracks) {
+      const ctx = (this.ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 48000 }));
+      this.mix = new GainNode(ctx, { gain: 1 });
+      // Segura os picos quando várias pessoas falam ao mesmo tempo (a soma estouraria).
+      this.limiter = new DynamicsCompressorNode(ctx, { threshold: -6, knee: 6, ratio: 12, attack: 0.003, release: 0.25 });
+      this.dest = ctx.createMediaStreamDestination();
+      this.dest.channelCount = 1;
+      this.dest.channelCountMode = 'explicit';
+      this.mix.connect(this.limiter).connect(this.dest);
+      this.sync(tracks);
+      const out = this.dest.stream.getAudioTracks();
+      // Opus a 32 kbps: voz clara, ~15 MB por hora. Vídeo 720p a 15 quadros por segundo: ~400 MB por hora.
+      const options = { mimeType: this.mimeType, audioBitsPerSecond: 32000 };
+      if (this.kind === 'video') {
+        this.canvas = new SceneCanvas(this.scene);
+        out.unshift(this.canvas.start());
+        options.videoBitsPerSecond = 800_000;
+      }
+      const rec = (this.recorder = new MediaRecorder(new MediaStream(out), options));
+      rec.ondataavailable = (e) => { if (e.data && e.data.size) this.onData(e.data); };
+      rec.onerror = (e) => this.onError(e.error || e);
+      this.stopped = new Promise((resolve) => { rec.onstop = resolve; });
+      rec.start(this.timeslice);
+      if (ctx.state === 'suspended') ctx.resume().catch(() => {});
+    }
+
+    /** Liga na mistura as faixas de áudio atuais e desliga as que saíram (gente que entrou/saiu, tela, microfone). */
+    sync(tracks) {
+      if (!this.ctx || this.ctx.state === 'closed') return;
+      const want = new Map();
+      for (const t of tracks) if (t && t.kind === 'audio' && t.readyState === 'live') want.set(t.id, t);
+      for (const [id, src] of this.sources) {
+        if (want.has(id)) continue;
+        try { src.disconnect(); } catch { /* ignore */ }
+        this.sources.delete(id);
+      }
+      for (const [id, track] of want) {
+        if (this.sources.has(id)) continue;
+        try {
+          const src = this.ctx.createMediaStreamSource(new MediaStream([track]));
+          src.connect(this.mix);
+          this.sources.set(id, src);
+        } catch (err) {
+          console.warn('[rtc] gravação: faixa de áudio ignorada', err);
+        }
+      }
+    }
+
+    /** Para e espera o último pedaço sair (o "dataavailable" final vem antes do "stop"). */
+    async stop() {
+      const rec = this.recorder;
+      if (rec && rec.state !== 'inactive') {
+        try { rec.stop(); } catch { /* já parado */ }
+        await this.stopped;
+      }
+      if (this.canvas) this.canvas.stop();
+      for (const src of this.sources.values()) { try { src.disconnect(); } catch { /* ignore */ } }
+      this.sources.clear();
+      if (this.ctx && this.ctx.state !== 'closed') await this.ctx.close().catch(() => {});
+    }
+  }
+
+  // Relógio da gravação em vídeo num Worker: o setInterval da página é freado quando a aba fica em segundo plano.
+  let tickerUrl = null;
+  const TICKER_SOURCE = 'let t; onmessage = (e) => { clearInterval(t); if (e.data > 0) t = setInterval(() => postMessage(0), e.data); };';
+
+  /**
+   * Desenha a chamada num quadro 1280x720 para a gravação em vídeo: câmeras e telas com o nome de cada um,
+   * foto (ou iniciais) de quem está sem câmera e contorno verde em quem fala. Com tela compartilhada, ela fica
+   * grande e as pessoas numa coluna ao lado. "scene()" devolve, a cada quadro, a lista de blocos:
+   * { kind: 'cam'|'screen', stream, showVideo, name, color, initials, avatarSrc, speaking }.
+   */
+  class SceneCanvas {
+    constructor(scene, { width = 1280, height = 720, fps = 15 } = {}) {
+      this.scene = scene || (() => []);
+      this.fps = fps;
+      this.canvas = document.createElement('canvas');
+      this.canvas.width = width;
+      this.canvas.height = height;
+      this.ctx = this.canvas.getContext('2d', { alpha: false });
+      this.videos = new Map(); // stream.id -> <video> só para a gravação (não depende do palco estar visível)
+      this.images = new Map(); // src da foto -> Image
+    }
+
+    start() {
+      this.draw();
+      this.track = this.canvas.captureStream(this.fps).getVideoTracks()[0];
+      tickerUrl ||= URL.createObjectURL(new Blob([TICKER_SOURCE], { type: 'text/javascript' }));
+      this.worker = new Worker(tickerUrl);
+      this.worker.onmessage = () => this.draw();
+      this.worker.postMessage(Math.round(1000 / this.fps));
+      return this.track;
+    }
+
+    stop() {
+      if (this.worker) this.worker.terminate();
+      if (this.track) this.track.stop();
+      for (const video of this.videos.values()) video.srcObject = null;
+      this.videos.clear();
+      this.worker = this.track = null;
+    }
+
+    draw() {
+      const { ctx, canvas } = this;
+      let tiles = [];
+      try { tiles = this.scene() || []; } catch (err) { console.warn('[rtc] gravação: cena', err); }
+      ctx.fillStyle = '#111214';
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+      const used = new Set();
+      for (const box of this.layout(tiles, canvas.width, canvas.height)) this.drawTile(box, used);
+      for (const [id, video] of this.videos) {
+        if (used.has(id)) continue;
+        video.srcObject = null;
+        this.videos.delete(id);
+      }
+    }
+
+    layout(tiles, W, H) {
+      const pad = 12;
+      const gap = 8;
+      if (!tiles.length) return [];
+      const screen = tiles.find((t) => t.kind === 'screen' && t.showVideo);
+      if (screen && tiles.length > 1) {
+        const others = tiles.filter((t) => t !== screen);
+        const sideW = 256;
+        const mainW = W - pad * 2 - gap - sideW;
+        const each = Math.min(144, (H - pad * 2 - gap * (others.length - 1)) / others.length);
+        return [
+          { tile: screen, x: pad, y: pad, w: mainW, h: H - pad * 2 },
+          ...others.map((t, i) => ({ tile: t, x: pad + mainW + gap, y: pad + i * (each + gap), w: sideW, h: each })),
+        ];
+      }
+      const n = tiles.length;
+      const cols = n === 1 ? 1 : n <= 4 ? 2 : n <= 9 ? 3 : 4;
+      const rows = Math.ceil(n / cols);
+      const cw = (W - pad * 2 - gap * (cols - 1)) / cols;
+      const ch = (H - pad * 2 - gap * (rows - 1)) / rows;
+      return tiles.map((t, i) => {
+        const row = Math.floor(i / cols);
+        const inRow = row === rows - 1 ? n - row * cols : cols;
+        const shift = ((cols - inRow) * (cw + gap)) / 2; // centraliza a última linha incompleta
+        return { tile: t, x: pad + shift + (i % cols) * (cw + gap), y: pad + row * (ch + gap), w: cw, h: ch };
+      });
+    }
+
+    videoFor(stream, used) {
+      used.add(stream.id);
+      let video = this.videos.get(stream.id);
+      if (!video) {
+        video = document.createElement('video');
+        video.muted = true;
+        video.playsInline = true;
+        video.srcObject = stream;
+        this.videos.set(stream.id, video);
+      }
+      if (video.paused) video.play().catch(() => {});
+      return video;
+    }
+
+    drawTile({ tile: t, x, y, w, h }, used) {
+      const ctx = this.ctx;
+      ctx.save();
+      roundedRect(ctx, x, y, w, h, 8);
+      ctx.fillStyle = t.kind === 'screen' ? '#000' : '#2b2d31';
+      ctx.fill();
+      ctx.clip();
+      const video = t.showVideo && t.stream ? this.videoFor(t.stream, used) : null;
+      if (video && video.readyState >= 2 && video.videoWidth) {
+        const vw = video.videoWidth;
+        const vh = video.videoHeight;
+        // Câmera preenche o bloco (corta as bordas); tela aparece inteira.
+        const scale = t.kind === 'screen' ? Math.min(w / vw, h / vh) : Math.max(w / vw, h / vh);
+        ctx.drawImage(video, x + (w - vw * scale) / 2, y + (h - vh * scale) / 2, vw * scale, vh * scale);
+      } else {
+        this.drawAvatar(t, x + w / 2, y + h / 2, Math.min(64, Math.min(w, h) * 0.22));
+      }
+      ctx.restore();
+
+      const size = h < 120 ? 11 : 14;
+      ctx.font = `600 ${size}px "Segoe UI", system-ui, sans-serif`;
+      const name = String(t.name || '');
+      const textW = Math.min(ctx.measureText(name).width, w - 28);
+      const lh = size + 8;
+      ctx.fillStyle = 'rgba(0, 0, 0, .6)';
+      roundedRect(ctx, x + 6, y + h - lh - 6, textW + 12, lh, 4);
+      ctx.fill();
+      ctx.fillStyle = '#fff';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.fillText(name, x + 12, y + h - 6 - lh / 2, w - 28);
+      if (t.speaking) {
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = '#23a55a';
+        roundedRect(ctx, x + 1.5, y + 1.5, w - 3, h - 3, 8);
+        ctx.stroke();
+      }
+    }
+
+    drawAvatar(t, cx, cy, r) {
+      const ctx = this.ctx;
+      let image = null;
+      if (t.avatarSrc) {
+        image = this.images.get(t.avatarSrc);
+        if (!image) {
+          image = new Image();
+          image.src = t.avatarSrc;
+          this.images.set(t.avatarSrc, image);
+        }
+      }
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, r, 0, Math.PI * 2);
+      ctx.fillStyle = t.color || '#5865f2';
+      ctx.fill();
+      if (image && image.complete && image.naturalWidth) {
+        ctx.clip();
+        const scale = Math.max((r * 2) / image.naturalWidth, (r * 2) / image.naturalHeight);
+        const iw = image.naturalWidth * scale;
+        const ih = image.naturalHeight * scale;
+        ctx.drawImage(image, cx - iw / 2, cy - ih / 2, iw, ih);
+      } else {
+        ctx.fillStyle = '#fff';
+        ctx.font = `700 ${Math.round(r * 0.8)}px "Segoe UI", system-ui, sans-serif`;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(t.initials || '?', cx, cy + 1);
+      }
+      ctx.restore();
+    }
+  }
+
+  function roundedRect(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    if (ctx.roundRect) { ctx.roundRect(x, y, w, h, r); return; }
+    ctx.rect(x, y, w, h);
+  }
+
+  window.UVozRTC = { VoiceSession, SpeakingDetector, NoiseSuppressor, CallRecorder, preloadNoise: () => { if (NoiseSuppressor.supported()) loadNoiseLib().catch(() => {}); } };
 })();
