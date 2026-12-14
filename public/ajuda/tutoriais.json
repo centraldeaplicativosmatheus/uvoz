@@ -3349,6 +3349,20 @@
      "html": "Copie o link de instalação pelo botão <b>Copiar</b>, abra uma nova guia e cole o link. A Shopify pede para você selecionar a loja: escolha a loja para a qual o app foi criado e clique em <b>Instalar</b>."
     },
     {
+     "t": "p",
+     "html": "Será necessário acrescentar o endereço IPv4 <b>15.229.170.95</b> no app. Para isso, clique no botão <b>Configurar Lista de permissões de IP</b>."
+    },
+    {
+     "t": "img",
+     "src": "shopify-ip-allowlist.png",
+     "w": 644,
+     "h": 261
+    },
+    {
+     "t": "p",
+     "html": "Ative a opção <b>Aplicar lista de permissões de IP</b> e adicione o IP informado anteriormente no campo <b>Endereços IP ou intervalos CIDR</b>. Salve."
+    },
+    {
      "t": "img",
      "src": "shopify-7.png",
      "w": 903,
