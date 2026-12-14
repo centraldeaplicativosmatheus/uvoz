@@ -12,6 +12,7 @@
       else if (k.startsWith('on')) node.addEventListener(k.slice(2), v);
       else node.setAttribute(k, v === true ? '' : v);
     }
+
     for (const c of children.flat()) {
       if (c == null || c === false) continue;
       node.append(c instanceof Node ? c : document.createTextNode(String(c)));
@@ -32,6 +33,7 @@
     screen: '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/>',
     trash: '<path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"/>',
     edit: '<path d="M4 20h4L19 9l-4-4L4 16zM14 6l4 4"/>',
+    reply: '<path d="M9 14 4 9l5-5M4 9h11a5 5 0 0 1 0 10h-2"/>',
     expand: '<path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5"/>',
     close: '<path d="M6 6l12 12M18 6L6 18"/>',
     at: '<circle cx="12" cy="12" r="4"/><path d="M16 12v1.5a2.5 2.5 0 0 0 5 0V12a9 9 0 1 0-3.5 7.1"/>',
@@ -46,11 +48,18 @@
     me: null,
     socketId: null,
     channels: [],
-    users: new Map(), // id -> { id, username, displayName, color, online, lastSeen }
+    users: new Map(), // id -> { id, username, displayName, color, avatarVersion, online, lastSeen }
     voice: new Map(), // socketId -> { socketId, userId, channelId, media }
     dms: new Map(), // dmId -> { id, userId, lastMessageAt }
-    unread: new Map(), // 'c:geral' | 'd:12' -> { unread, mentions, lastReadId }
-    view: null, // { type: 'channel'|'voice'|'dm', id }
+    // Conversas de atendimento (clientes) e de leads (visitantes do site) que aparecem nas filas:
+    // id -> { id, inbox: 'support'|'leads', status, assigneeId, lastMessageAt, resolvedCount, contact, app }
+    support: new Map(),
+    // Por fila: { canAnswer, agentIds }; null se a fila não está em uso. Só quem atende (canAnswer)
+    // abre as conversas; os demais veem a fila.
+    inboxes: { support: null, leads: null },
+    showResolved: { support: false, leads: false },
+    unread: new Map(), // 'c:geral' | 'd:12' | 's:7' -> { unread, mentions, lastReadId }
+    view: null, // { type: 'channel'|'voice'|'dm'|'support', id }
     conv: new Map(), // key -> { list, hasMore, loading, loaded }
     divider: new Map(), // key -> lastReadId no momento em que a conversa foi aberta
     typing: new Map(), // key -> Map(userId -> timeout)
@@ -68,7 +77,10 @@
     del(k) { try { localStorage.removeItem(k); } catch { /* ignore */ } },
   };
 
-  const keyOf = (scope) => `${scope.type === 'dm' ? 'd' : 'c'}:${scope.id}`;
+  const KEY_PREFIX = { channel: 'c', dm: 'd', support: 's' };
+  const keyOf = (scope) => `${KEY_PREFIX[scope.type]}:${scope.id}`;
+  // DMs e atendimentos: toda mensagem recebida conta como aviso (nos canais, só as menções).
+  const isDirectKey = (key) => key.startsWith('d:') || key.startsWith('s:');
   const viewScope = () => (state.view && state.view.type !== 'voice' ? { type: state.view.type, id: state.view.id } : null);
   const viewKey = () => (viewScope() ? keyOf(viewScope()) : null);
   const channelById = (id) => state.channels.find((c) => c.id === id);
@@ -89,13 +101,284 @@
     return String(name || '?').split(/\s+/).filter(Boolean).slice(0, 2).map((p) => p[0].toUpperCase()).join('') || '?';
   }
 
+  const avatarImageCache = new Map();
+  function loadAvatarImage(user, image) {
+    const key = `${user.id}:${user.avatarVersion}`;
+    let request = avatarImageCache.get(key);
+    if (!request) {
+      request = fetch(`/api/users/${encodeURIComponent(user.id)}/avatar?v=${encodeURIComponent(user.avatarVersion)}`, {
+        headers: { Authorization: `Bearer ${state.token}` },
+      }).then((response) => {
+        if (!response.ok) throw new Error('Não foi possível carregar a foto de perfil.');
+        return response.blob();
+      }).then((blob) => URL.createObjectURL(blob)).catch((err) => {
+        avatarImageCache.delete(key);
+        console.error('[uvoz] erro carregando foto de perfil:', err);
+        return null;
+      });
+      avatarImageCache.set(key, request);
+    }
+    request.then((url) => { if (url) image.src = url; });
+  }
+
+  function renderAvatar(element, user) {
+    element.style.background = user?.color || '#80848e';
+    element.replaceChildren(initials(user?.displayName || user?.name));
+    if (!user?.id || !user.avatarVersion) return;
+    const image = el('img', { class: 'avatar-image', alt: '' });
+    element.append(image);
+    loadAvatarImage(user, image);
+  }
+
   function avatar(user, size = '') {
-    return el('div', { class: `avatar ${size}`, style: `background:${user?.color || '#80848e'}` }, initials(user?.displayName || user?.name));
+    const element = el('div', { class: `avatar ${size}` });
+    renderAvatar(element, user);
+    return element;
   }
 
   function avatarWithPresence(user, size = 'sm') {
     return el('div', { class: 'avatar-wrap' }, avatar(user, size), el('span', { class: `presence ${user?.online ? 'on' : 'off'}` }));
   }
+
+  const imageViewerDialog = $('#image-viewer-dialog');
+  const imageViewerImage = $('#image-viewer-image');
+  function openImageViewer(src, name) {
+    imageViewerImage.src = src;
+    imageViewerImage.alt = name;
+    $('#image-viewer-caption').textContent = name;
+    imageViewerDialog.showModal();
+  }
+  $('#close-image-viewer').addEventListener('click', () => imageViewerDialog.close());
+  imageViewerDialog.addEventListener('click', (event) => {
+    if (event.target === imageViewerDialog) imageViewerDialog.close();
+  });
+  imageViewerDialog.addEventListener('close', () => {
+    imageViewerImage.removeAttribute('src');
+    $('#image-viewer-caption').textContent = '';
+  });
+
+  const profileMenuDialog = $('#profile-menu-dialog');
+  const profilePhotoDialog = $('#profile-photo-dialog');
+  const profilePhotoInput = $('#profile-photo-input');
+  const avatarCrop = $('#avatar-crop');
+  const avatarCropImage = $('#avatar-crop-image');
+  const avatarZoom = $('#avatar-zoom');
+  const saveProfilePhoto = $('#save-profile-photo');
+  const cancelProfilePhoto = $('#cancel-profile-photo');
+  const changeProfilePhoto = $('#change-profile-photo');
+  let profilePhotoLoadId = 0;
+  let profilePhotoSaving = false;
+  const avatarCropState = {
+    file: null, mimeType: null, image: null, imageUrl: null, zoom: 1, offsetX: 0, offsetY: 0,
+    renderedWidth: 0, renderedHeight: 0, left: 0, top: 0, scale: 1, drag: null,
+  };
+
+  function updateAvatarCrop() {
+    const image = avatarCropState.image;
+    const size = avatarCrop.clientWidth;
+    if (!image || !size) return;
+    const fitScale = Math.max(size / image.naturalWidth, size / image.naturalHeight);
+    const scale = fitScale * avatarCropState.zoom;
+    const width = image.naturalWidth * scale;
+    const height = image.naturalHeight * scale;
+    avatarCropState.offsetX = Math.max(-(width - size) / 2, Math.min((width - size) / 2, avatarCropState.offsetX));
+    avatarCropState.offsetY = Math.max(-(height - size) / 2, Math.min((height - size) / 2, avatarCropState.offsetY));
+    avatarCropState.renderedWidth = width;
+    avatarCropState.renderedHeight = height;
+    avatarCropState.scale = scale;
+    avatarCropState.left = (size - width) / 2 + avatarCropState.offsetX;
+    avatarCropState.top = (size - height) / 2 + avatarCropState.offsetY;
+    avatarCropImage.style.width = `${width}px`;
+    avatarCropImage.style.height = `${height}px`;
+    avatarCropImage.style.left = `${avatarCropState.left}px`;
+    avatarCropImage.style.top = `${avatarCropState.top}px`;
+  }
+
+  function resetAvatarCrop() {
+    profilePhotoLoadId++;
+    if (avatarCropState.imageUrl) URL.revokeObjectURL(avatarCropState.imageUrl);
+    Object.assign(avatarCropState, {
+      file: null, mimeType: null, image: null, imageUrl: null, zoom: 1, offsetX: 0, offsetY: 0,
+      renderedWidth: 0, renderedHeight: 0, left: 0, top: 0, scale: 1, drag: null,
+    });
+    avatarCropImage.removeAttribute('src');
+    saveProfilePhoto.disabled = true;
+    avatarZoom.value = '1';
+  }
+
+  function loadProfilePhoto(file) {
+    if (!file) return;
+    const extension = file.name.split('.').pop().toLowerCase();
+    const expectedType = extension === 'png' ? 'image/png' : ['jpg', 'jpeg'].includes(extension) ? 'image/jpeg' : null;
+    if (!expectedType || (file.type && file.type !== expectedType)) {
+      toast('Escolha uma imagem PNG ou JPEG (.png, .jpg ou .jpeg).', 'error');
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toast('A imagem deve ter no máximo 10 MB.', 'error');
+      return;
+    }
+    const imageUrl = URL.createObjectURL(file);
+    const image = new Image();
+    const loadId = ++profilePhotoLoadId;
+    image.onload = () => {
+      if (loadId !== profilePhotoLoadId) {
+        URL.revokeObjectURL(imageUrl);
+        return;
+      }
+      if (avatarCropState.imageUrl) URL.revokeObjectURL(avatarCropState.imageUrl);
+      avatarCropState.file = file;
+      avatarCropState.mimeType = expectedType;
+      avatarCropState.image = image;
+      avatarCropState.imageUrl = imageUrl;
+      avatarCropState.zoom = 1;
+      avatarCropState.offsetX = 0;
+      avatarCropState.offsetY = 0;
+      avatarCropImage.src = imageUrl;
+      avatarZoom.value = '1';
+      saveProfilePhoto.disabled = false;
+      if (!profilePhotoDialog.open) profilePhotoDialog.showModal();
+      requestAnimationFrame(updateAvatarCrop);
+    };
+    image.onerror = () => {
+      URL.revokeObjectURL(imageUrl);
+      if (loadId === profilePhotoLoadId) toast('Não foi possível abrir essa imagem.', 'error');
+    };
+    image.src = imageUrl;
+  }
+
+  $('#me-avatar').addEventListener('click', () => {
+    $('#profile-email').value = state.me?.email || '';
+    profileMenuDialog.showModal();
+  });
+  $('#edit-profile-photo').addEventListener('click', () => {
+    profileMenuDialog.close();
+    profilePhotoInput.click();
+  });
+  $('#save-profile-email').addEventListener('click', async () => {
+    const email = $('#profile-email').value.trim();
+    if (!email) {
+      toast('Informe um email válido.', 'error');
+      return;
+    }
+    const button = $('#save-profile-email');
+    button.disabled = true;
+    try {
+      const response = await fetch('/api/profile/email', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${state.token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ email }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Não foi possível salvar o email.');
+      state.me.email = result.email;
+      toast('Email de login atualizado.');
+    } catch (err) {
+      toast(err.message || 'Não foi possível salvar o email.', 'error');
+    } finally {
+      button.disabled = false;
+    }
+  });
+  profilePhotoInput.addEventListener('change', () => {
+    loadProfilePhoto(profilePhotoInput.files?.[0]);
+    profilePhotoInput.value = '';
+  });
+  changeProfilePhoto.addEventListener('click', () => {
+    if (!profilePhotoSaving) profilePhotoInput.click();
+  });
+  cancelProfilePhoto.addEventListener('click', () => {
+    if (!profilePhotoSaving) profilePhotoDialog.close();
+  });
+  profilePhotoDialog.addEventListener('cancel', (event) => {
+    if (profilePhotoSaving) event.preventDefault();
+  });
+  profilePhotoDialog.addEventListener('close', resetAvatarCrop);
+  avatarZoom.addEventListener('input', () => {
+    avatarCropState.zoom = Number(avatarZoom.value);
+    updateAvatarCrop();
+  });
+  avatarCrop.addEventListener('pointerdown', (event) => {
+    if (!avatarCropState.image) return;
+    event.preventDefault();
+    avatarCrop.setPointerCapture(event.pointerId);
+    avatarCropState.drag = {
+      pointerId: event.pointerId, x: event.clientX, y: event.clientY,
+      offsetX: avatarCropState.offsetX, offsetY: avatarCropState.offsetY,
+    };
+  });
+  avatarCrop.addEventListener('pointermove', (event) => {
+    const drag = avatarCropState.drag;
+    if (!drag || drag.pointerId !== event.pointerId) return;
+    avatarCropState.offsetX = drag.offsetX + event.clientX - drag.x;
+    avatarCropState.offsetY = drag.offsetY + event.clientY - drag.y;
+    updateAvatarCrop();
+  });
+  const stopAvatarCropDrag = (event) => {
+    if (avatarCropState.drag?.pointerId === event.pointerId) avatarCropState.drag = null;
+  };
+  avatarCrop.addEventListener('pointerup', stopAvatarCropDrag);
+  avatarCrop.addEventListener('pointercancel', stopAvatarCropDrag);
+  window.addEventListener('resize', updateAvatarCrop);
+
+  saveProfilePhoto.addEventListener('click', async () => {
+    if (!avatarCropState.image || !state.me || saveProfilePhoto.disabled) return;
+    profilePhotoSaving = true;
+    saveProfilePhoto.disabled = true;
+    cancelProfilePhoto.disabled = true;
+    changeProfilePhoto.disabled = true;
+    saveProfilePhoto.textContent = 'Salvando…';
+    try {
+      const size = avatarCrop.clientWidth;
+      const sourceSize = size / avatarCropState.scale;
+      const sourceX = Math.max(0, Math.min(
+        avatarCropState.image.naturalWidth - sourceSize,
+        -avatarCropState.left / avatarCropState.scale,
+      ));
+      const sourceY = Math.max(0, Math.min(
+        avatarCropState.image.naturalHeight - sourceSize,
+        -avatarCropState.top / avatarCropState.scale,
+      ));
+      const canvas = document.createElement('canvas');
+      canvas.width = 512;
+      canvas.height = 512;
+      const context = canvas.getContext('2d');
+      if (!context) throw new Error('Não foi possível preparar a imagem.');
+      context.drawImage(
+        avatarCropState.image, sourceX, sourceY, sourceSize, sourceSize,
+        0, 0, canvas.width, canvas.height,
+      );
+      const mimeType = avatarCropState.mimeType;
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, mimeType, 0.9));
+      if (!blob) throw new Error('Não foi possível preparar a imagem.');
+      const extension = mimeType === 'image/png' ? 'png' : 'jpg';
+      const response = await fetch('/api/profile/avatar', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${state.token}`,
+          'Content-Type': 'application/octet-stream',
+          'X-File-Name': encodeURIComponent(`avatar.${extension}`),
+        },
+        body: blob,
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Não foi possível salvar a foto de perfil.');
+      if (!result.user) throw new Error('O servidor não confirmou a atualização da foto.');
+      onUserUpdated(result.user);
+      profilePhotoDialog.close();
+      toast('Foto de perfil atualizada.');
+    } catch (err) {
+      toast(err.message || 'Não foi possível salvar a foto de perfil.', 'error');
+    } finally {
+      profilePhotoSaving = false;
+      saveProfilePhoto.textContent = 'Salvar foto';
+      cancelProfilePhoto.disabled = false;
+      changeProfilePhoto.disabled = false;
+      if (profilePhotoDialog.open) saveProfilePhoto.disabled = !avatarCropState.image;
+    }
+  });
 
   // Formatadores criados uma vez (toLocale*String monta um Intl novo a cada chamada).
   const TIME_FMT = new Intl.DateTimeFormat('pt-BR', { hour: '2-digit', minute: '2-digit' });
@@ -181,12 +464,15 @@
     $('#auth-form').classList.toggle('register', mode === 'register');
     $('#auth-submit').textContent = mode === 'login' ? 'Entrar' : 'Criar conta';
     $('#auth-password').autocomplete = mode === 'login' ? 'current-password' : 'new-password';
+    $('#forgot-password').hidden = mode !== 'login';
     $('#login-error').textContent = '';
   }
   document.querySelectorAll('.auth-tabs button').forEach((b) => b.addEventListener('click', () => setAuthMode(b.dataset.mode)));
 
+  let authConfig = { requiresAccessCode: false, selfServiceReset: true };
   fetch('/api/config').then((r) => r.json()).then((cfg) => {
     if (!cfg.requiresAccessCode) $('#auth-code-wrap').remove();
+    authConfig = cfg;
   }).catch(() => {});
 
   $('#auth-form').addEventListener('submit', async (e) => {
@@ -198,6 +484,7 @@
     };
     if (authMode === 'register') {
       body.displayName = $('#auth-display').value.trim();
+      body.email = $('#auth-email').value.trim();
       body.accessCode = $('#auth-code')?.value || '';
     }
     btn.disabled = true;
@@ -218,10 +505,165 @@
     }
   });
 
+  // Esqueci minha senha: a pessoa digita o nome e a senha nova e já entra (mesma exigência do cadastro).
+  const forgotPasswordDialog = $('#forgot-password-dialog');
+  const forgotPasswordMessage = $('#forgot-password-message');
+  const forgotPasswordAccounts = $('#forgot-password-accounts');
+  const forgotPasswordNew = $('#forgot-password-new');
+  let forgotPasswordUsername = null; // conta escolhida quando o nome digitado serve para mais de uma
+  function clearForgotPassword() {
+    for (const id of ['forgot-password-login', 'forgot-password-new', 'forgot-password-code']) $(`#${id}`).value = '';
+    $('#forgot-password-show').checked = false;
+    forgotPasswordNew.type = 'password';
+    forgotPasswordUsername = null;
+    forgotPasswordAccounts.hidden = true;
+    forgotPasswordAccounts.replaceChildren();
+    forgotPasswordMessage.textContent = '';
+  }
+  $('#forgot-password').addEventListener('click', () => {
+    clearForgotPassword();
+    const open = authConfig.selfServiceReset !== false;
+    $('#forgot-password-intro').textContent = open
+      ? 'Digite seu nome e escolha uma senha nova. Você já entra em seguida.'
+      : 'Peça um link de redefinição ao administrador do UVoz. Ao abrir o link, você escolhe a senha nova e já entra.';
+    for (const id of ['forgot-password-login-wrap', 'forgot-password-new-wrap', 'forgot-password-show-wrap', 'confirm-forgot-password']) $(`#${id}`).hidden = !open;
+    $('#forgot-password-code-wrap').hidden = !open || !authConfig.requiresAccessCode;
+    const typed = $('#auth-username').value.trim();
+    if (typed) $('#forgot-password-login').value = typed;
+    forgotPasswordDialog.showModal();
+  });
+  $('#cancel-forgot-password').addEventListener('click', () => forgotPasswordDialog.close());
+  forgotPasswordDialog.addEventListener('close', clearForgotPassword);
+  $('#forgot-password-show').addEventListener('change', (e) => {
+    forgotPasswordNew.type = e.target.checked ? 'text' : 'password';
+  });
+  $('#forgot-password-login').addEventListener('input', () => {
+    forgotPasswordUsername = null;
+    forgotPasswordAccounts.hidden = true;
+  });
+  async function submitForgotPassword() {
+    const login = forgotPasswordUsername || $('#forgot-password-login').value.trim();
+    const password = forgotPasswordNew.value;
+    if (!login) { forgotPasswordMessage.textContent = 'Digite seu nome, usuário ou email.'; return; }
+    if (password.length < 8) { forgotPasswordMessage.textContent = 'A senha deve ter pelo menos 8 caracteres.'; return; }
+    const button = $('#confirm-forgot-password');
+    button.disabled = true;
+    forgotPasswordMessage.textContent = '';
+    try {
+      const response = await fetch('/api/password-reset/self', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ login, password, accessCode: $('#forgot-password-code').value }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (response.status === 409 && result.accounts) {
+        forgotPasswordAccounts.replaceChildren(...result.accounts.map((account) => el('button', {
+          type: 'button',
+          onclick: () => { forgotPasswordUsername = account.username; submitForgotPassword(); },
+        }, account.displayName, el('small', {}, `@${account.username}`))));
+        forgotPasswordAccounts.hidden = false;
+        forgotPasswordMessage.textContent = result.error;
+        return;
+      }
+      if (!response.ok) throw new Error(result.error || 'Não foi possível salvar a senha.');
+      forgotPasswordDialog.close();
+      storage.set('uvoz:token', result.token);
+      $('#login-error').textContent = '';
+      $('#auth-username').value = result.user.username;
+      toast(`Senha alterada. Seu usuário é @${result.user.username}.`);
+      connect(result.token);
+    } catch (err) {
+      forgotPasswordMessage.textContent = err.message || 'Não foi possível salvar a senha.';
+    } finally {
+      button.disabled = false;
+    }
+  }
+  $('#forgot-password-form').addEventListener('submit', (e) => {
+    e.preventDefault();
+    submitForgotPassword();
+  });
+
+  // Link de redefinição (/#redefinir=TOKEN): a pessoa escolhe a senha nova e já entra.
+  const resetPasswordDialog = $('#reset-password-dialog');
+  const resetPasswordInput = $('#reset-password-input');
+  const resetPasswordMessage = $('#reset-password-message');
+  let resetPasswordToken = null;
+  function resetTokenFromUrl() {
+    const match = /^#redefinir=([\w-]{20,100})$/.exec(location.hash);
+    if (!match) return null;
+    history.replaceState(null, '', location.pathname + location.search);
+    return match[1];
+  }
+  async function openPasswordReset(token) {
+    resetPasswordToken = token;
+    resetPasswordInput.value = '';
+    $('#reset-password-show').checked = false;
+    resetPasswordInput.type = 'password';
+    resetPasswordMessage.textContent = '';
+    $('#reset-password-intro').textContent = 'Conferindo o link…';
+    for (const id of ['reset-password-field', 'reset-password-show-wrap', 'confirm-reset-password']) $(`#${id}`).hidden = true;
+    if (!resetPasswordDialog.open) resetPasswordDialog.showModal();
+    try {
+      const response = await fetch(`/api/password-reset/${encodeURIComponent(token)}`);
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Não foi possível conferir o link.');
+      $('#reset-password-intro').textContent =
+        `Olá, ${result.displayName}! Escolha a nova senha da conta @${result.username}.`;
+      for (const id of ['reset-password-field', 'reset-password-show-wrap', 'confirm-reset-password']) $(`#${id}`).hidden = false;
+      resetPasswordInput.focus();
+    } catch (err) {
+      $('#reset-password-intro').textContent = '';
+      resetPasswordMessage.textContent = err.message || 'Não foi possível conferir o link.';
+    }
+  }
+  $('#reset-password-show').addEventListener('change', (e) => {
+    resetPasswordInput.type = e.target.checked ? 'text' : 'password';
+  });
+  $('#cancel-reset-password').addEventListener('click', () => resetPasswordDialog.close());
+  resetPasswordDialog.addEventListener('close', () => {
+    resetPasswordToken = null;
+    resetPasswordInput.value = '';
+  });
+  $('#reset-password-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const password = resetPasswordInput.value;
+    if (!resetPasswordToken || $('#confirm-reset-password').hidden) return;
+    if (password.length < 8) {
+      resetPasswordMessage.textContent = 'A senha deve ter pelo menos 8 caracteres.';
+      return;
+    }
+    const button = $('#confirm-reset-password');
+    button.disabled = true;
+    resetPasswordMessage.textContent = '';
+    try {
+      const response = await fetch('/api/password-reset/complete', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ token: resetPasswordToken, password }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'Não foi possível salvar a senha.');
+      resetPasswordDialog.close();
+      storage.set('uvoz:token', result.token);
+      $('#login-error').textContent = '';
+      toast('Senha alterada. Bem-vindo de volta!');
+      connect(result.token);
+    } catch (err) {
+      resetPasswordMessage.textContent = err.message || 'Não foi possível salvar a senha.';
+    } finally {
+      button.disabled = false;
+    }
+  });
+  window.addEventListener('hashchange', () => {
+    const token = resetTokenFromUrl();
+    if (token) openPasswordReset(token);
+  });
+
   function showLogin(message) {
     clearStagedAttachments();
     document.documentElement.classList.remove('has-session');
     state.me = null;
+    clearReplyComposer();
     $('#login').hidden = false;
     $('#app').hidden = true;
     if (message) $('#login-error').textContent = message;
@@ -231,6 +673,12 @@
   $('#logout').addEventListener('click', async () => {
     const token = state.token;
     leaveCall({ silent: true });
+    clearReplyComposer();
+    for (const request of [...avatarImageCache.values(), ...attachmentImageUrls.values()]) {
+      request.then((url) => { if (url) URL.revokeObjectURL(url); });
+    }
+    avatarImageCache.clear();
+    attachmentImageUrls.clear();
     storage.del('uvoz:token');
     state.socket && state.socket.disconnect();
     state.socket = null;
@@ -249,7 +697,8 @@
     state.token = token;
     // "view" vai no handshake para o servidor já devolver as mensagens da conversa aberta junto do init.
     const socket = (state.socket = io({
-      auth: (cb) => cb({ token: state.token, view: viewScope() || savedView() }),
+      // "client" diz ao servidor qual formato de dados este app.js entende (ver CLIENT_VERSION no servidor).
+      auth: (cb) => cb({ token: state.token, view: viewScope() || savedView(), client: 5 }),
       transports: ['websocket', 'polling'],
     }));
 
@@ -300,8 +749,10 @@
       u.online = online;
       if (lastSeen) u.lastSeen = lastSeen;
       renderMembers(); renderDms(); renderHeader();
+      if (Object.values(state.inboxes).some((box) => box?.agentIds.includes(userId))) renderSupport();
     });
     socket.on('user:new', (u) => { state.users.set(u.id, u); userIdx = null; renderMembers(); });
+    socket.on('user:updated', onUserUpdated);
 
     socket.on('channel:created', (c) => { if (!channelById(c.id)) state.channels.push(c); renderChannels(); });
     socket.on('channel:deleted', ({ channelId }) => {
@@ -324,6 +775,30 @@
       updateUnreadRow(scope); updateTitle();
     });
     socket.on('typing', onTyping);
+    const onConversationUpsert = (inbox) => (conversation) => {
+      if (!state.inboxes[inbox]) return;
+      const updated = { ...conversation, inbox };
+      state.support.set(conversation.id, updated);
+      previewCache.delete(conversation.id);
+      renderSupport();
+      if (state.view?.type !== 'support' || state.view.id !== conversation.id) return;
+      if (canAnswer(updated)) return renderHeader();
+      // A conversa aberta foi transferida para outra pessoa e este usuário não atende a fila dela.
+      state.unread.delete(`s:${conversation.id}`);
+      updateTitle();
+      toast(`A conversa com ${updated.contact.name} foi transferida para outra pessoa.`);
+      openDefault();
+    };
+    socket.on('support:transferred', ({ id, byUserId, unread }) => {
+      const conversation = state.support.get(id);
+      if (!conversation) return;
+      const key = `s:${id}`;
+      if (unread && viewKey() !== key) state.unread.set(key, unread);
+      renderSupport(); updateTitle();
+      toast(`${userName(byUserId)} transferiu para você a conversa com ${conversation.contact.name}.`);
+    });
+    socket.on('support:upsert', onConversationUpsert('support'));
+    socket.on('lead:upsert', onConversationUpsert('leads'));
     socket.on('dm:upsert', (dm) => {
       const prev = state.dms.get(dm.id);
       state.dms.set(dm.id, { ...prev, ...dm });
@@ -354,7 +829,7 @@
   function savedView() {
     try {
       const v = JSON.parse(storage.get('uvoz:view') || 'null');
-      return v && (v.type === 'channel' || v.type === 'dm') ? { type: v.type, id: v.id } : null;
+      return v && ['channel', 'dm', 'support'].includes(v.type) ? { type: v.type, id: v.id } : null;
     } catch { return null; }
   }
 
@@ -363,6 +838,7 @@
     const reconnecting = !!state.me && state.me.id === data.me.id && !$('#app').hidden;
     if (lastUserId !== data.me.id) { // outra conta nesta aba: nada do estado anterior vale
       state.view = null; state.conv.clear(); state.divider.clear(); pendings.clear();
+      clearReplyComposer();
       clearStagedAttachments();
     }
     lastUserId = data.me.id;
@@ -375,6 +851,11 @@
     userIdx = null;
     state.voice = new Map(data.voice.map((v) => [v.socketId, v]));
     state.dms = new Map(data.dms.map((d) => [d.id, d]));
+    state.support = new Map();
+    for (const [inbox, queue] of [['support', data.supportQueue], ['leads', data.leadQueue]]) {
+      state.inboxes[inbox] = queue ? { canAnswer: !!queue.canAnswer, agentIds: queue.agentIds || [] } : null;
+      for (const c of queue?.conversations || []) state.support.set(c.id, { ...c, inbox });
+    }
     state.unread = new Map(Object.entries(data.unread));
 
     // Conversas: mantém só a que está aberta (as outras recarregam sob demanda) e a marca para
@@ -395,9 +876,8 @@
     document.documentElement.classList.remove('has-session');
     $('#me-name').textContent = state.me.displayName;
     $('#me-status').textContent = `@${state.me.username}`;
-    $('#me-avatar').replaceChildren(initials(state.me.displayName));
-    $('#me-avatar').style.background = state.me.color;
-    renderChannels(); renderDms(); renderMembers(); updateTitle();
+    renderAvatar($('#me-avatar'), state.me);
+    renderChannels(); renderSupport(); renderDms(); renderMembers(); updateTitle();
 
     if (reconnecting && state.view && isValidView(state.view)) {
       // Reconexão: não troca a tela por "Carregando…" nem perde a posição de leitura.
@@ -425,10 +905,31 @@
     });
   }
 
+  function onUserUpdated(user) {
+    const updatedUser = { ...state.users.get(user.id), ...user };
+    state.users.set(user.id, updatedUser);
+    userIdx = null;
+    if (state.me?.id === user.id) {
+      state.me = updatedUser;
+      $('#me-name').textContent = updatedUser.displayName;
+      $('#me-status').textContent = `@${updatedUser.username}`;
+      renderAvatar($('#me-avatar'), updatedUser);
+    }
+    if (replyingTo?.author.id === user.id) renderReplyComposer();
+    renderChannels();
+    renderDms();
+    renderMembers();
+    renderHeader();
+    if (state.view?.type === 'voice') renderStage();
+    else if (state.view) renderMessagesKeepingScroll();
+    if (state.call) scheduleStageRender();
+  }
+
   const idle = (fn) => (window.requestIdleCallback ? requestIdleCallback(fn, { timeout: 4000 }) : setTimeout(fn, 1500));
 
   function isValidView(v) {
     if (v.type === 'dm') return state.dms.has(Number(v.id));
+    if (v.type === 'support') return canAnswer(state.support.get(Number(v.id)));
     const c = channelById(v.id);
     return !!c && ((v.type === 'voice') === (c.type === 'voice'));
   }
@@ -457,9 +958,9 @@
   function badge(key) {
     const u = state.unread.get(key);
     if (!u) return null;
-    const isDm = key.startsWith('d:');
-    const count = isDm ? u.unread : u.mentions;
-    return count > 0 ? el('span', { class: 'badge', title: isDm ? 'Mensagens não lidas' : 'Menções' }, count > 99 ? '99+' : count) : null;
+    const direct = isDirectKey(key);
+    const count = direct ? u.unread : u.mentions;
+    return count > 0 ? el('span', { class: 'badge', title: direct ? 'Mensagens não lidas' : 'Menções' }, count > 99 ? '99+' : count) : null;
   }
 
   function renderTextChannels() {
@@ -532,6 +1033,266 @@
     if (!list.length) $('#dm-list').append(el('li', { class: 'empty-hint muted' }, 'Clique em alguém na lista de membros para conversar.'));
   }
 
+  /** Abre a conversa quem atende a fila dela ou quem a recebeu por transferência. */
+  const canAnswer = (conversation) => !!conversation
+    && (!!state.inboxes[conversation.inbox]?.canAnswer || conversation.assigneeId === state.me.id);
+  const firstNameOf = (user) => String(user?.displayName || '').trim().split(/\s+/)[0] || '';
+
+  const INBOX_UI = {
+    support: {
+      id: 'support', me: 'Você atende os clientes', openLabel: 'Em atendimento',
+      empty: 'Ninguém em atendimento agora.', resolvedLabel: 'Já atendidos',
+    },
+    leads: {
+      id: 'leads', me: 'Você atende os leads do site', openLabel: 'Em aberto',
+      empty: 'Nenhum lead em aberto.', resolvedLabel: 'Já atendidos',
+    },
+  };
+
+  /**
+   * Seções "Atendimento" (clientes) e "Leads" (visitantes do site): quem atende, as conversas em aberto
+   * e, sob demanda, as já atendidas. Toda a equipe vê as filas; só quem atende cada uma abre as conversas.
+   */
+  function renderSupport() {
+    for (const inbox of Object.keys(INBOX_UI)) renderInbox(inbox);
+  }
+
+  function renderInbox(inbox) {
+    const ui = INBOX_UI[inbox];
+    const box = state.inboxes[inbox];
+    $(`#${ui.id}-section`).hidden = !box;
+    if (!box) return;
+    const all = [...state.support.values()].filter((c) => c.inbox === inbox).sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+    const open = all.filter((c) => c.status === 'open');
+    const resolved = all.filter((c) => c.status !== 'open');
+
+    $(`#${ui.id}-agents`).replaceChildren(...box.agentIds.map((id) => state.users.get(id)).filter(Boolean).map((u) => {
+      const isMe = u.id === state.me.id;
+      return el('li', {
+        class: `support-agent ${isMe ? '' : 'clickable'}`,
+        title: isMe ? ui.me : `Enviar mensagem para ${u.displayName}`,
+        onclick: isMe ? null : () => openDm(u.id),
+      },
+      avatarWithPresence(u, 'xs'),
+      el('span', { class: 'channel-name' }, u.displayName),
+      el('small', { class: 'muted' }, 'atende'));
+    }));
+
+    const row = (c) => {
+      const key = `s:${c.id}`;
+      const isOpen = c.status === 'open';
+      const active = state.view?.type === 'support' && state.view.id === c.id;
+      const done = c.resolvedCount || 0;
+      const history = done ? `${done} ${done === 1 ? 'atendimento concluído' : 'atendimentos concluídos'}` : 'primeiro atendimento';
+      // Com quem está a conversa: a vez no rodízio dos leads ou quem a recebeu por transferência.
+      const owner = state.users.get(c.assigneeId) || null;
+      const mine = !!owner && owner.id === state.me.id;
+      const openable = canAnswer(c);
+      const access = openable
+        ? { role: 'button', tabindex: 0,
+          onclick: () => openView({ type: 'support', id: c.id }),
+          onkeydown: (e) => e.key === 'Enter' && openView({ type: 'support', id: c.id }) }
+        : {};
+      return el('li', {},
+        el('div', {
+          class: `channel dm support-row ${isOpen ? '' : 'resolved'} ${openable ? '' : 'readonly'} ${active ? 'active' : ''} ${state.unread.get(key)?.unread ? 'unread' : ''}`,
+          dataset: { key },
+          // Sem "title": o balão de prévia (ao passar o mouse ou focar) já traz estes dados e as mensagens.
+          'aria-label': [c.contact.name, c.app.name, history, owner ? `com ${mine ? 'você' : owner.displayName}` : null,
+            openable ? null : 'só quem atende abre a conversa'].filter(Boolean).join(' · '),
+          onmouseenter: (e) => schedulePreview(c.id, e.currentTarget),
+          onmouseleave: leavePreview,
+          onfocus: (e) => schedulePreview(c.id, e.currentTarget),
+          onblur: hidePreview,
+          ...access,
+        },
+        avatar({ displayName: c.contact.name, color: c.contact.color }, 'xs'),
+        el('span', { class: 'channel-name' }, c.contact.name),
+        badge(key),
+        isOpen && owner ? el('small', { class: `support-owner ${mine ? 'mine' : ''}` }, mine ? 'você' : firstNameOf(owner)) : null,
+        !isOpen && done ? el('span', { class: 'support-count' }, done > 99 ? '99+' : done) : null));
+    };
+
+    $(`#${ui.id}-open-label`).textContent = `${ui.openLabel} — ${open.length}`;
+    $(`#${ui.id}-list`).replaceChildren(...open.map(row));
+    if (!open.length) $(`#${ui.id}-list`).append(el('li', { class: 'empty-hint muted' }, ui.empty));
+
+    // O servidor envia os atendidos mais recentes; acima desse limite a contagem é "N+".
+    const toggle = $(`#${ui.id}-resolved-toggle`);
+    const expanded = state.showResolved[inbox];
+    toggle.hidden = !resolved.length;
+    toggle.replaceChildren(
+      el('span', { class: 'support-caret' }, expanded ? '▾' : '▸'),
+      `${ui.resolvedLabel} — ${resolved.length >= 50 ? '50+' : resolved.length}`);
+    toggle.setAttribute('aria-expanded', String(expanded));
+    $(`#${ui.id}-resolved`).hidden = !expanded || !resolved.length;
+    $(`#${ui.id}-resolved`).replaceChildren(...resolved.map(row));
+  }
+  for (const [inbox, ui] of Object.entries(INBOX_UI)) {
+    $(`#${ui.id}-resolved-toggle`).addEventListener('click', () => {
+      state.showResolved[inbox] = !state.showResolved[inbox];
+      renderInbox(inbox);
+    });
+  }
+  // Prévia da conversa ao passar o mouse na fila: as últimas mensagens, para toda a equipe.
+  const previewCache = new Map(); // id -> { messages, hasMore }; descartada quando a conversa muda
+  const previewPop = $('#support-preview');
+  let previewTimer = null;
+  let previewFor = null; // { id, anchor } da linha sob o mouse
+
+  function schedulePreview(id, anchor) {
+    if (!window.matchMedia('(hover: hover)').matches) return; // em telas de toque não há "passar o mouse"
+    clearTimeout(previewTimer);
+    previewFor = { id, anchor };
+    previewTimer = setTimeout(() => showPreview(id, anchor), 350);
+  }
+
+  function hidePreview() {
+    clearTimeout(previewTimer);
+    clearTimeout(previewLeaveTimer);
+    previewFor = null;
+    previewPop.hidden = true;
+  }
+
+  // Quem pode apagar mensagens de clientes usa o botão dentro da prévia: ela espera o mouse chegar.
+  let previewLeaveTimer = null;
+  function leavePreview() {
+    if (!state.me?.canDeleteSupport) return hidePreview();
+    clearTimeout(previewTimer);
+    clearTimeout(previewLeaveTimer);
+    previewLeaveTimer = setTimeout(hidePreview, 300);
+  }
+  previewPop.addEventListener('mouseenter', () => clearTimeout(previewLeaveTimer));
+  previewPop.addEventListener('mouseleave', hidePreview);
+
+  /** Linha da fila sob a prévia aberta; a fila pode ter sido redesenhada desde que o mouse chegou. */
+  function previewAnchor(id) {
+    if (previewFor?.id !== id) return null;
+    if (!previewFor.anchor.isConnected) {
+      previewFor.anchor = document.querySelector(`.support-row[data-key="s:${id}"]`) || previewFor.anchor;
+    }
+    return previewFor.anchor.isConnected ? previewFor.anchor : null;
+  }
+
+  function showPreview(id, anchor) {
+    const conversation = state.support.get(id);
+    if (!conversation || !anchor.isConnected) return;
+    renderPreview(conversation, previewCache.get(id) || null, anchor);
+    if (previewCache.has(id)) return;
+    state.socket.emit('support:preview', { id }, (res) => {
+      if (res?.error || !res?.messages) {
+        if (previewFor?.id === id) renderPreview(conversation, { error: res?.error || 'Não foi possível carregar a conversa.' }, anchor);
+        return;
+      }
+      previewCache.set(id, res);
+      const current = previewAnchor(id);
+      if (current) renderPreview(state.support.get(id) || conversation, res, current);
+    });
+  }
+
+  function renderPreview(c, data, anchor) {
+    const owner = state.users.get(c.assigneeId);
+    const done = c.resolvedCount || 0;
+    const meta = [c.app.name,
+      c.status === 'open' ? (c.inbox === 'leads' ? 'em aberto' : 'em atendimento') : 'atendido',
+      done ? `${done} ${done === 1 ? 'atendimento concluído' : 'atendimentos concluídos'}` : null,
+      owner ? `com ${owner.id === state.me.id ? 'você' : owner.displayName}` : null].filter(Boolean).join(' · ');
+    const who = (m) => (m.from === 'contact' ? c.contact.name : firstNameOf(state.users.get(m.authorId)) || 'Equipe');
+    const line = (m) => {
+      const files = m.files ? `${m.files === 1 ? '📎 1 arquivo' : `📎 ${m.files} arquivos`}` : '';
+      if (m.from === 'system') return el('li', { class: 'preview-system' }, m.text);
+      return el('li', { class: `preview-msg ${m.from}` },
+        el('div', { class: 'preview-author' }, el('strong', {}, who(m)), el('time', { class: 'muted' }, fmtTime(m.ts)),
+          m.from === 'contact' && state.me.canDeleteSupport ? el('button', {
+            type: 'button', class: 'icon-btn small danger', title: 'Apagar', 'aria-label': 'Apagar mensagem do cliente',
+            onclick: () => deleteContactMessage(m.id, () => {
+              previewCache.delete(c.id);
+              const current = previewAnchor(c.id);
+              if (current) showPreview(c.id, current);
+            }),
+          }, svg(ICONS.trash)) : null),
+        el('div', { class: 'preview-text' }, [m.text, files].filter(Boolean).join(' ')));
+    };
+    const body = !data ? el('p', { class: 'muted preview-note' }, 'Carregando…')
+      : data.error ? el('p', { class: 'muted preview-note' }, data.error)
+        : !data.messages.length ? el('p', { class: 'muted preview-note' }, 'Nenhuma mensagem ainda.')
+          : el('ul', { class: 'preview-list' },
+            data.hasMore ? el('li', { class: 'preview-system' }, 'mensagens anteriores…') : null,
+            data.messages.map(line));
+    previewPop.replaceChildren(
+      el('header', { class: 'preview-head' },
+        avatar({ displayName: c.contact.name, color: c.contact.color }, 'sm'),
+        el('div', { class: 'preview-title' }, el('strong', {}, c.contact.name), el('small', { class: 'muted' }, meta))),
+      body,
+      canAnswer(c) ? null : el('p', { class: 'muted preview-note' }, 'Só quem atende abre e responde a conversa.'));
+    previewPop.classList.toggle('interactive', !!state.me.canDeleteSupport);
+    previewPop.hidden = false;
+    // Ao lado da linha, sem sair da tela; as mensagens mais recentes ficam à vista.
+    const rect = anchor.getBoundingClientRect();
+    const height = previewPop.offsetHeight;
+    const left = Math.min(rect.right + 8, window.innerWidth - previewPop.offsetWidth - 8);
+    const top = Math.max(8, Math.min(rect.top - 12, window.innerHeight - height - 8));
+    previewPop.style.left = `${Math.max(8, left)}px`;
+    previewPop.style.top = `${top}px`;
+    const list = previewPop.querySelector('.preview-list');
+    if (list) list.scrollTop = list.scrollHeight;
+  }
+  $('.sidebar-scroll').addEventListener('scroll', hidePreview, { passive: true });
+
+  const viewedConversation = () => (state.view?.type === 'support' ? state.support.get(state.view.id) : null);
+  $('#support-status').addEventListener('click', () => {
+    const conversation = viewedConversation();
+    if (!conversation) return;
+    const status = conversation.status === 'open' ? 'resolved' : 'open';
+    state.socket.emit('support:status', { id: conversation.id, status }, (res) => res?.error && toast(res.error, 'error'));
+  });
+  $('#support-take').addEventListener('click', () => {
+    const conversation = viewedConversation();
+    if (!conversation) return;
+    state.socket.emit('support:take', { id: conversation.id }, (res) => res?.error && toast(res.error, 'error'));
+  });
+
+  // Transferência: quem está com a conversa escolhe a pessoa da equipe que vai continuar o atendimento.
+  const transferDialog = $('#transfer-dialog');
+  function renderTransferResults() {
+    const conversation = viewedConversation();
+    if (!conversation) return transferDialog.close();
+    const q = normalize($('#transfer-search').value);
+    const agentIds = state.inboxes[conversation.inbox]?.agentIds || [];
+    const list = [...state.users.values()]
+      .filter((u) => u.id !== state.me.id && u.id !== conversation.assigneeId
+        && (!q || normalize(u.displayName).includes(q) || u.username.includes(q)))
+      .sort((a, b) => (agentIds.includes(b.id) - agentIds.includes(a.id)) || (b.online - a.online)
+        || a.displayName.localeCompare(b.displayName, 'pt-BR'))
+      .slice(0, 30);
+    $('#transfer-results').replaceChildren(...list.map((u) => el('li', {},
+      el('button', { type: 'button', class: 'dm-result', onclick: () => transferTo(conversation, u) },
+        avatarWithPresence(u, 'sm'),
+        el('span', { class: 'member-info' }, el('span', {}, u.displayName),
+          el('small', { class: 'muted' }, agentIds.includes(u.id) ? `@${u.username} · atende esta fila` : `@${u.username}`))))));
+    if (!list.length) $('#transfer-results').append(el('li', { class: 'muted empty-hint' }, 'Ninguém encontrado.'));
+  }
+  function transferTo(conversation, user) {
+    transferDialog.close();
+    state.socket.emit('support:transfer', { id: conversation.id, userId: user.id }, (res) => {
+      if (res?.error) return toast(res.error, 'error');
+      toast(`Conversa com ${conversation.contact.name} transferida para ${user.displayName}.`);
+    });
+  }
+  $('#support-transfer').addEventListener('click', () => {
+    const conversation = viewedConversation();
+    if (!conversation) return;
+    $('#transfer-title').textContent = `Transferir a conversa com ${conversation.contact.name}`;
+    $('#transfer-search').value = '';
+    renderTransferResults();
+    transferDialog.showModal();
+    $('#transfer-search').focus();
+  });
+  $('#transfer-search').addEventListener('input', renderTransferResults);
+  $('#transfer-search').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); $('#transfer-results .dm-result')?.click(); }
+  });
+
   function renderMembers() {
     const all = [...state.users.values()].sort((a, b) => a.displayName.localeCompare(b.displayName, 'pt-BR'));
     const inVoice = new Map();
@@ -559,7 +1320,7 @@
 
   function updateTitle() {
     let total = 0;
-    for (const [key, u] of state.unread) total += key.startsWith('d:') ? u.unread : u.mentions;
+    for (const [key, u] of state.unread) total += isDirectKey(key) ? u.unread : u.mentions;
     const title = total ? `(${total}) UVoz · Unicopag` : 'UVoz · Unicopag';
     if (document.title !== title) document.title = title;
     // App instalado (PWA): contador no ícone da barra de tarefas / tela inicial.
@@ -571,7 +1332,11 @@
   /** Atualiza só a linha de uma conversa (negrito + selo), sem refazer as listas. */
   function updateUnreadRow(key) {
     const row = document.querySelector(`#sidebar .channel[data-key="${CSS.escape(key)}"]`);
-    if (!row) { if (key.startsWith('d:')) renderDms(); return; }
+    if (!row) {
+      if (key.startsWith('d:')) renderDms();
+      if (key.startsWith('s:')) renderSupport();
+      return;
+    }
     row.classList.toggle('unread', !!state.unread.get(key)?.unread);
     row.querySelector('.badge')?.remove();
     const b = badge(key);
@@ -612,7 +1377,7 @@
   // Navegação
   // -------------------------------------------------------------------------
   function openView(view) {
-    view = { type: view.type, id: view.type === 'dm' ? Number(view.id) : view.id };
+    view = { type: view.type, id: view.type === 'dm' || view.type === 'support' ? Number(view.id) : view.id };
     const prevKey = viewKey();
     const nextKey = view.type === 'voice' ? null : keyOf(view);
     if (prevKey !== nextKey && stagedAttachments?.length && !sendingMessage) {
@@ -626,6 +1391,7 @@
     closeMentionPopup();
     state.editingId = null;
     const key = viewKey();
+    if (view.type === 'voice' || (prevKey && prevKey !== key)) clearReplyComposer();
     if (prevKey && prevKey !== key) { state.divider.delete(prevKey); trimConv(prevKey); }
 
     if (view.type === 'voice') {
@@ -640,7 +1406,9 @@
       if (u && u.unread && !state.divider.has(key)) state.divider.set(key, u.lastReadId || 0);
       $('#composer-input').placeholder = view.type === 'dm'
         ? `Mensagem para @${state.users.get(state.dms.get(view.id)?.userId)?.displayName || ''}`
-        : `Conversar em #${channelById(view.id)?.name || ''}`;
+        : view.type === 'support'
+          ? `Responder a ${state.support.get(view.id)?.contact.name || 'cliente'}`
+          : `Conversar em #${channelById(view.id)?.name || ''}`;
       $('#composer-input').value = storage.get(`uvoz:draft:${key}`) || '';
       autoGrow();
       loadMessages();
@@ -651,6 +1419,13 @@
     markActiveRow();
   }
 
+  /** Link para continuar a conversa com o lead no WhatsApp; números sem código do país são do Brasil. */
+  function whatsappLink(phone) {
+    const digits = String(phone || '').replace(/\D/g, '');
+    if (digits.length < 10) return null;
+    return `https://wa.me/${digits.length <= 11 ? `55${digits}` : digits}`;
+  }
+
   function renderHeader() {
     const v = state.view;
     if (!v) return;
@@ -658,7 +1433,31 @@
     const av = $('#header-avatar');
     av.hidden = true;
     icon.hidden = false;
-    if (v.type === 'dm') {
+    const conversation = v.type === 'support' ? state.support.get(v.id) : null;
+    const statusButton = $('#support-status');
+    const isLead = conversation?.inbox === 'leads';
+    const whatsapp = isLead ? whatsappLink(conversation.contact.phone) : null;
+    statusButton.hidden = !conversation;
+    // "Assumir" aparece quando a conversa está com outra pessoa (nos leads, também quando está sem ninguém).
+    $('#support-take').hidden = !conversation || conversation.assigneeId === state.me.id
+      || (!isLead && !conversation.assigneeId);
+    $('#support-transfer').hidden = !conversation;
+    $('#lead-whatsapp').hidden = !whatsapp;
+    if (whatsapp) $('#lead-whatsapp').href = whatsapp;
+    if (conversation) {
+      const { contact, app } = conversation;
+      const owner = state.users.get(conversation.assigneeId) || null;
+      const withOwner = owner ? `com ${owner.id === state.me.id ? 'você' : owner.displayName}` : null;
+      icon.hidden = true;
+      av.hidden = false;
+      av.replaceChildren(avatar({ displayName: contact.name, color: contact.color }, 'xs'));
+      $('#header-title').textContent = contact.name;
+      $('#header-topic').textContent = (isLead
+        ? [app.name, contact.phone, contact.email, withOwner || 'sem responsável']
+        : [app.name, contact.email, `conta ${contact.externalId}`, withOwner]).filter(Boolean).join(' · ');
+      statusButton.textContent = conversation.status === 'open' ? 'Resolver' : 'Reabrir';
+      statusButton.classList.toggle('btn-primary', conversation.status === 'open');
+    } else if (v.type === 'dm') {
       const u = state.users.get(state.dms.get(v.id)?.userId);
       icon.hidden = true;
       av.hidden = false;
@@ -737,9 +1536,52 @@
   // Mensagens
   // -------------------------------------------------------------------------
   const box = $('#messages');
+  const attachmentImageUrls = new Map();
+  function loadAttachmentImage(attachment, image) {
+    let imageUrl = attachmentImageUrls.get(attachment.id);
+    if (!imageUrl) {
+      imageUrl = fetch(`/api/attachments/${encodeURIComponent(attachment.id)}`, {
+        headers: { Authorization: `Bearer ${state.token}` },
+      }).then((response) => {
+        if (!response.ok) throw new Error('Arquivo indisponível.');
+        return response.blob();
+      }).then((blob) => URL.createObjectURL(blob)).catch((err) => {
+        attachmentImageUrls.delete(attachment.id);
+        console.error('[uvoz] erro carregando anexo de imagem:', err);
+        toast(err.message, 'error');
+        return null;
+      });
+      attachmentImageUrls.set(attachment.id, imageUrl);
+    }
+    imageUrl.then((url) => { if (url) image.src = url; });
+  }
+
+  function replyReferenceNode(message) {
+    if (!message) return null;
+    const user = state.users.get(message.author.id);
+    const authorName = user?.displayName || message.author.name;
+    const author = { ...user, id: message.author.id, displayName: authorName, color: user?.color || message.author.color };
+    const imageAttachment = message.attachments?.find((attachment) => attachment.type.startsWith('image/'));
+    const firstAttachment = message.attachments?.[0];
+    const excerpt = message.text?.trim()
+      || (imageAttachment ? imageAttachment.name : firstAttachment?.name)
+      || 'Mensagem sem texto';
+    const thumbnail = imageAttachment
+      ? el('img', { class: 'reply-thumbnail', alt: imageAttachment.name, loading: 'lazy' })
+      : null;
+    if (thumbnail) loadAttachmentImage(imageAttachment, thumbnail);
+    return el('div', { class: 'reply-reference' },
+      avatar(author, 'xs'),
+      el('div', { class: 'reply-reference-info' },
+        el('strong', { title: authorName }, authorName),
+        el('span', { class: 'reply-reference-text', title: excerpt }, excerpt)),
+      thumbnail);
+  }
 
   const newConv = () => ({ list: [], hasMore: false, loading: false, loaded: false, stale: false, promise: null, queue: [] });
-  const scopeOfKey = (key) => (key.startsWith('d:') ? { type: 'dm', id: Number(key.slice(2)) } : { type: 'channel', id: key.slice(2) });
+  const scopeOfKey = (key) => (key.startsWith('d:') ? { type: 'dm', id: Number(key.slice(2)) }
+    : key.startsWith('s:') ? { type: 'support', id: Number(key.slice(2)) }
+      : { type: 'channel', id: key.slice(2) });
   const msgSel = (id) => `.msg[data-id="${id}"]`;
   const loadingHint = () => el('div', { class: 'messages-loading muted' }, 'Role para cima para ver mensagens antigas…');
   const dividerNode = () => el('div', { class: 'new-divider' }, el('span', {}, 'Novas mensagens'));
@@ -791,7 +1633,7 @@
   function prefetch(key) {
     if (!state.socket?.connected || state.conv.get(key)?.loaded) return;
     const scope = scopeOfKey(key);
-    if (scope.type === 'dm' ? !state.dms.has(scope.id) : !channelById(scope.id)) return;
+    if (!isValidView(scope)) return;
     fetchConv(scope).catch(() => {});
   }
 
@@ -876,17 +1718,41 @@
   const isGrouped = (prev, m) => prev && prev.author.id === m.author.id && prev.author.name === m.author.name
     && m.ts - prev.ts < 5 * 60 * 1000;
 
+  function deleteContactMessage(id, done) {
+    if (!confirm('Apagar esta mensagem do cliente? Ela some também para o cliente e não pode ser recuperada.')) return;
+    state.socket.emit('message:delete', { id }, (res) => (res?.error ? toast(res.error, 'error') : done?.()));
+  }
+
   function messageActions(m) {
-    if (m.author.id !== state.me.id) return null;
+    // Atendimentos: o cliente já recebeu a mensagem, então não há editar, apagar nem citar. Só quem
+    // tem a permissão apaga o que o cliente escreveu.
+    if (m.scope.type === 'support') {
+      if (!m.fromContact || !state.me.canDeleteSupport) return null;
+      return el('div', { class: 'msg-actions' }, el('button', {
+        type: 'button',
+        class: 'icon-btn small danger', title: 'Apagar', 'aria-label': 'Apagar mensagem do cliente',
+        onclick: () => deleteContactMessage(m.id),
+      }, svg(ICONS.trash)));
+    }
+    const isMine = m.author.id === state.me.id;
     return el('div', { class: 'msg-actions' },
-      m.text ? el('button', { class: 'icon-btn small', title: 'Editar', 'aria-label': 'Editar mensagem', onclick: () => startEdit(m.id) }, svg(ICONS.edit)) : null,
+      isMine && m.text ? el('button', { type: 'button', class: 'icon-btn small', title: 'Editar', 'aria-label': 'Editar mensagem', onclick: () => startEdit(m.id) }, svg(ICONS.edit)) : null,
       el('button', {
+        type: 'button', class: 'icon-btn small', title: 'Responder', 'aria-label': 'Responder mensagem',
+        onclick: () => {
+          replyingTo = m;
+          renderReplyComposer();
+          input.focus();
+        },
+      }, svg(ICONS.reply)),
+      isMine ? el('button', {
+        type: 'button',
         class: 'icon-btn small danger', title: 'Apagar', 'aria-label': 'Apagar mensagem',
         onclick: () => {
           if (!confirm('Apagar esta mensagem?')) return;
           state.socket.emit('message:delete', { id: m.id }, (res) => res?.error && toast(res.error, 'error'));
         },
-      }, svg(ICONS.trash)));
+      }, svg(ICONS.trash)) : null);
   }
 
   function messageBody(m) {
@@ -909,8 +1775,10 @@
         if (e.key === 'Escape') { state.editingId = null; rerenderMessage(m.id); }
       });
       setTimeout(() => { ta.focus(); ta.setSelectionRange(ta.value.length, ta.value.length); ta.style.height = ta.scrollHeight + 'px'; }, 0);
-      return el('div', { class: 'msg-edit' }, ta,
-        el('small', { class: 'muted' }, 'Enter para salvar · Esc para cancelar'));
+      return el('div', { class: 'msg-content' },
+        m.replyTo ? replyReferenceNode(m.replyTo) : null,
+        el('div', { class: 'msg-edit' }, ta,
+          el('small', { class: 'muted' }, 'Enter para salvar · Esc para cancelar')));
     }
     const text = m.text ? el('div', { class: 'msg-text' }, richText(m.text, isChannel),
       m.editedTs ? el('small', { class: 'edited muted', title: fmtTime(m.editedTs) }, ' (editado)') : null) : null;
@@ -934,26 +1802,27 @@
       };
       if (attachment.type.startsWith('image/')) {
         const image = el('img', { class: 'attachment-preview', alt: attachment.name, title: attachment.name });
-        image.addEventListener('click', download);
-        fetch(`/api/attachments/${encodeURIComponent(attachment.id)}`, {
-          headers: { Authorization: `Bearer ${state.token}` },
-        }).then((response) => {
-          if (!response.ok) throw new Error('Arquivo indisponível.');
-          return response.blob();
-        }).then((blob) => { image.src = URL.createObjectURL(blob); }).catch((err) => {
-          toast(err.message, 'error');
+        image.addEventListener('click', () => {
+          const src = image.getAttribute('src');
+          if (src) openImageViewer(src, attachment.name);
         });
+        loadAttachmentImage(attachment, image);
         item.append(image);
       }
       item.append(el('button', { type: 'button', class: 'attachment-download', onclick: download },
         `${attachment.name} · ${(attachment.size / (1024 * 1024)).toFixed(2)} MB`));
       return item;
     });
-    return el('div', { class: 'msg-content' }, text,
+    return el('div', { class: 'msg-content' },
+      m.replyTo ? replyReferenceNode(m.replyTo) : null,
+      text,
       attachments.length ? el('div', { class: 'message-attachments' }, attachments) : null);
   }
 
   function messageNode(m, grouped) {
+    if (m.system) {
+      return el('div', { class: 'msg system', dataset: { id: m.id } }, el('span', { title: FULL_FMT.format(m.ts) }, m.text));
+    }
     const cls = `msg ${grouped ? 'grouped' : ''} ${mentionsMe(m) ? 'mentioned' : ''}`;
     const author = state.users.get(m.author.id);
     const name = author?.displayName || m.author.name;
@@ -964,7 +1833,7 @@
         messageBody(m), messageActions(m));
     }
     return el('div', { class: cls, dataset: { id: m.id } },
-      avatar({ displayName: name, color }),
+      avatar({ ...author, id: m.author.id, displayName: name, color }),
       el('div', { class: 'msg-body' },
         el('div', { class: 'msg-head' },
           el('strong', {
@@ -972,6 +1841,7 @@
             class: m.author.id && m.author.id !== state.me.id ? 'clickable' : '',
             onclick: m.author.id && m.author.id !== state.me.id ? () => openDm(m.author.id) : null,
           }, name),
+          m.fromContact ? el('small', { class: 'msg-tag' }, state.support.get(m.scope.id)?.inbox === 'leads' ? 'lead' : 'cliente') : null,
           el('time', { class: 'muted', title: FULL_FMT.format(m.ts) }, fmtTime(m.ts))),
         messageBody(m)),
       messageActions(m));
@@ -979,6 +1849,26 @@
 
   function welcomeNode() {
     const v = state.view;
+    if (v.type === 'support') {
+      const conversation = state.support.get(v.id);
+      const contact = conversation?.contact;
+      if (conversation?.inbox === 'leads') {
+        const whatsapp = whatsappLink(contact.phone);
+        const detail = (label, value) => (value ? el('p', { class: 'muted lead-detail' }, el('strong', {}, `${label}: `), value) : null);
+        return el('div', { class: 'messages-welcome' },
+          avatar({ displayName: contact.name, color: contact.color }, 'xl'),
+          el('h2', {}, contact.name),
+          el('p', { class: 'muted' }, `Lead que chegou pelo chat de ${conversation.app.name}. As respostas aparecem para a pessoa no próprio site.`),
+          detail('WhatsApp', whatsapp
+            ? el('a', { href: whatsapp, target: '_blank', rel: 'noopener noreferrer' }, contact.phone) : contact.phone),
+          detail('E-mail', contact.email),
+          detail('Página', contact.source));
+      }
+      return el('div', { class: 'messages-welcome' },
+        avatar({ displayName: contact?.name, color: contact?.color }, 'xl'),
+        el('h2', {}, contact?.name || ''),
+        el('p', { class: 'muted' }, `Este é o começo do atendimento.${conversation ? ` O cliente escreve pela aplicação ${conversation.app.name}.` : ''}`));
+    }
     if (v.type === 'dm') {
       const u = state.users.get(state.dms.get(v.id)?.userId);
       return el('div', { class: 'messages-welcome' },
@@ -1065,7 +1955,7 @@
     return true;
   }
 
-  function addPending(scope, text) {
+  function addPending(scope, text, replyTo) {
     const key = keyOf(scope);
     const conv = state.conv.get(key);
     const list = pendings.get(key) || [];
@@ -1073,6 +1963,7 @@
     const m = {
       id: `p${Date.now()}${list.length}`, scope, text, ts: Date.now(), editedTs: null, mentions: [], mentionsEveryone: false,
       author: { id: state.me.id, name: state.me.displayName, color: state.me.color },
+      replyTo: replyTo || null,
     };
     const node = messageNode(m, isGrouped(prev, m));
     node.classList.add('pending');
@@ -1092,6 +1983,7 @@
       if (!conv.list.some((x) => x.id === m.id)) { conv.list.push(m); added = true; }
     } else if (conv) conv.queue.push(m); // página a caminho: entra quando ela chegar
     if (m.author.id) clearTyping(key, m.author.id);
+    else if (m.fromContact) clearTyping(key, `contact:${m.author.name}`);
     if (m.scope.type === 'dm') {
       const dm = state.dms.get(m.scope.id);
       if (dm) dm.lastMessageAt = m.ts;
@@ -1100,12 +1992,15 @@
     const isOpen = viewKey() === key;
     const viewing = isOpen && !document.hidden;
     const mine = m.author.id === state.me.id;
+    // Em atendimentos só as mensagens do cliente pedem atenção (não os avisos do sistema nem as respostas de colegas).
+    const direct = m.scope.type === 'dm' || (m.scope.type === 'support' && m.fromContact);
+    const counts = m.scope.type === 'support' ? direct : !m.system;
 
-    if (!mine && !viewing) {
+    if (!mine && !viewing && counts) {
       const u = state.unread.get(key) || { unread: 0, mentions: 0, lastReadId: 0 };
       if (!state.unread.has(key) && conv?.list.length > 1) u.lastReadId = conv.list[conv.list.length - 2].id;
       u.unread += 1;
-      if (m.scope.type === 'dm' || mentionsMe(m)) u.mentions += 1;
+      if (direct || mentionsMe(m)) u.mentions += 1;
       u.lastMessageId = m.id;
       state.unread.set(key, u);
       if (isOpen && !state.divider.has(key)) state.divider.set(key, u.lastReadId);
@@ -1131,9 +2026,10 @@
 
     if (mine) return;
     if (viewing) { markRead(); return; }
+    if (!counts) return;
     updateUnreadRow(key);
     updateTitle();
-    if (m.scope.type === 'dm' || mentionsMe(m)) notify(m);
+    if (direct || mentionsMe(m)) notify(m);
   }
 
   function onMessageUpdated(m) {
@@ -1142,19 +2038,42 @@
     if (!conv) return;
     conv.queue = conv.queue.map((x) => (x.id === m.id ? m : x));
     const idx = conv.list.findIndex((x) => x.id === m.id);
-    if (idx === -1) return;
-    conv.list[idx] = m;
-    if (viewKey() === key && state.editingId !== m.id) rerenderMessage(m.id);
+    if (idx !== -1) conv.list[idx] = m;
+    const referenced = [];
+    for (const candidate of [...conv.list, ...conv.queue]) {
+      if (candidate.replyTo?.id === m.id) {
+        candidate.replyTo = m;
+        if (!referenced.includes(candidate.id)) referenced.push(candidate.id);
+      }
+    }
+    if (replyingTo?.id === m.id) {
+      replyingTo = m;
+      renderReplyComposer();
+    }
+    if (idx === -1 && !referenced.length) return;
+    if (viewKey() === key) {
+      if (idx !== -1 && state.editingId !== m.id) rerenderMessage(m.id);
+      for (const id of referenced) rerenderMessage(id);
+    }
   }
 
   function onMessageDeleted({ id, scope }) {
     const key = keyOf(scope);
     const conv = state.conv.get(key);
     if (!conv) return;
+    const referenced = [];
+    for (const message of [...conv.list, ...conv.queue]) {
+      if (message.replyTo?.id === id) {
+        message.replyTo = null;
+        if (!referenced.includes(message.id)) referenced.push(message.id);
+      }
+    }
     conv.queue = conv.queue.filter((x) => x.id !== id);
     conv.list = conv.list.filter((x) => x.id !== id);
+    if (replyingTo?.id === id) clearReplyComposer();
     if (state.editingId === id) state.editingId = null;
     if (viewKey() !== key) return;
+    for (const messageId of referenced) rerenderMessage(messageId);
     const node = box.querySelector(msgSel(id));
     if (!node) return;
     const next = node.nextElementSibling;
@@ -1176,18 +2095,38 @@
 
   // Composer
   const input = $('#composer-input');
+  const replyPreview = $('#reply-preview');
   const fileInput = $('#attachment-input');
   const attachmentList = $('#attachment-list');
   const stagedAttachments = [];
-  const MAX_MESSAGE_ATTACHMENTS = 15 * 1024 * 1024;
-  const MAX_MESSAGE_VIDEO = 10 * 1024 * 1024;
+  let replyingTo = null;
+  const MAX_MESSAGE_ATTACHMENTS = 10 * 1024 * 1024;
+  const MAX_MESSAGE_IMAGES = 5;
   const ALLOWED_ATTACHMENT_EXTENSIONS = new Set([
-    'txt', 'csv', 'xls', 'xlsx', 'ods', 'doc', 'docx', 'odt',
+    'pdf', 'txt', 'csv', 'xls', 'xlsx', 'ods', 'doc', 'docx', 'odt', 'ppt', 'pptx',
     'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp',
     'mp4', 'webm', 'mov', 'm4v', 'avi', 'mkv',
   ]);
   let sendingMessage = false;
   let lastTypingSent = 0;
+  function renderReplyComposer() {
+    replyPreview.hidden = !replyingTo;
+    if (!replyingTo) {
+      replyPreview.replaceChildren();
+      return;
+    }
+    replyPreview.replaceChildren(
+      replyReferenceNode(replyingTo),
+      el('button', {
+        type: 'button', class: 'icon-btn small', title: 'Cancelar resposta', 'aria-label': 'Cancelar resposta',
+        onclick: clearReplyComposer,
+      }, svg(ICONS.close)),
+    );
+  }
+  function clearReplyComposer() {
+    replyingTo = null;
+    renderReplyComposer();
+  }
   function formatFileSize(size) {
     return size < 1024 * 1024 ? `${(size / 1024).toFixed(0)} KB` : `${(size / (1024 * 1024)).toFixed(2)} MB`;
   }
@@ -1209,23 +2148,29 @@
     if (!newFiles.length) return;
     if (sendingMessage) return toast('Aguarde o envio atual antes de anexar outros arquivos.', 'info');
     let total = stagedAttachments.reduce((sum, item) => sum + item.file.size, 0);
+    let imageCount = stagedAttachments.filter((item) =>
+      item.file.type.startsWith('image/') ||
+      ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp'].includes(item.file.name.split('.').pop().toLowerCase()),
+    ).length;
     for (const file of newFiles) {
       const extension = file.name.split('.').pop().toLowerCase();
       if (!ALLOWED_ATTACHMENT_EXTENSIONS.has(extension)) {
         toast(`Formato não permitido: ${file.name}`, 'error');
         continue;
       }
-      const isVideo = ['mp4', 'webm', 'mov', 'm4v', 'avi', 'mkv'].includes(extension);
-      if (isVideo && file.size > MAX_MESSAGE_VIDEO) {
-        toast(`Vídeos podem ter no máximo 10 MB: ${file.name}`, 'error');
+      const isImage = file.type.startsWith('image/') ||
+        ['jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'bmp'].includes(extension);
+      if (isImage && imageCount >= MAX_MESSAGE_IMAGES) {
+        toast('Você pode enviar no máximo 5 imagens por mensagem.', 'error');
         continue;
       }
       if (file.size > MAX_MESSAGE_ATTACHMENTS || total + file.size > MAX_MESSAGE_ATTACHMENTS) {
-        toast('O limite total de arquivos por mensagem é 15 MB.', 'error');
+        toast('O limite total de arquivos por mensagem é 10 MB.', 'error');
         continue;
       }
       stagedAttachments.push({ file, id: null });
       total += file.size;
+      if (isImage) imageCount += 1;
     }
     renderStagedAttachments();
   }
@@ -1263,7 +2208,7 @@
   input.addEventListener('blur', () => setTimeout(closeMentionPopup, 150));
   input.addEventListener('keydown', (e) => {
     if (mentionState.open && handleMentionKey(e)) return;
-    if (e.key === 'ArrowUp' && !input.value) {
+    if (e.key === 'ArrowUp' && !input.value && state.view?.type !== 'support') {
       const conv = state.conv.get(viewKey());
       const mine = conv?.list.slice().reverse().find((m) => m.author.id === state.me.id);
       if (mine) { e.preventDefault(); startEdit(mine.id); }
@@ -1345,10 +2290,11 @@
     const token = state.token;
     const socket = state.socket;
     const files = stagedAttachments.slice();
+    const replyTo = replyingTo;
     sendingMessage = true;
     $('#attach-files').disabled = true;
     renderStagedAttachments();
-    const pend = text ? addPending(scope, text) : null;
+    const pend = text ? addPending(scope, text, replyTo) : null;
     try {
       const attachmentIds = [];
       for (const item of files) {
@@ -1359,13 +2305,18 @@
         throw new Error('A conexão mudou. Envie a mensagem novamente.');
       }
       const result = await new Promise((resolve) => {
-        socket.timeout(15000).emit('message:send', { scope, text, attachmentIds }, (err, res) => resolve({ err, res }));
+        socket.timeout(15000).emit(
+          'message:send',
+          { scope, text, attachmentIds, replyToId: replyTo?.id || null },
+          (err, res) => resolve({ err, res }),
+        );
       });
       if (result.err || result.res?.error) {
         if (pend) dropPending(key, (p) => p === pend);
         throw new Error(result.err ? 'A mensagem não foi enviada. Verifique sua conexão.' : result.res.error);
       }
       if (result.res?.message) onMessageNew(result.res.message);
+      if (replyingTo?.id === replyTo?.id) clearReplyComposer();
       stagedAttachments.splice(0, files.length);
       renderStagedAttachments();
       if (input.value.trim() === text) {
@@ -1396,6 +2347,7 @@
   }
 
   function updateMentionPopup() {
+    if (state.view?.type === 'support') return closeMentionPopup(); // o texto vai para um cliente
     const caret = input.selectionStart;
     const before = input.value.slice(0, caret);
     const m = before.match(/(^|\s)@([\p{L}\p{N}._-]{0,32})$/u);
@@ -1455,12 +2407,14 @@
   }
 
   // ----- Digitando… ----------------------------------------------------------
-  function onTyping({ scope, userId }) {
+  // Quem digita é um usuário (userId) ou, em atendimentos, o cliente (identificado por "contact:<nome>").
+  function onTyping({ scope, userId, name }) {
     const key = keyOf(scope);
+    const who = userId ?? `contact:${name}`;
     if (!state.typing.has(key)) state.typing.set(key, new Map());
     const map = state.typing.get(key);
-    clearTimeout(map.get(userId));
-    map.set(userId, setTimeout(() => clearTyping(key, userId), 4000));
+    clearTimeout(map.get(who));
+    map.set(who, setTimeout(() => clearTyping(key, who), 4000));
     renderTyping();
   }
   function clearTyping(key, userId) {
@@ -1471,7 +2425,8 @@
     renderTyping();
   }
   function renderTyping() {
-    const names = [...(state.typing.get(viewKey())?.keys() || [])].map(userName);
+    const names = [...(state.typing.get(viewKey())?.keys() || [])]
+      .map((who) => (typeof who === 'string' ? who.slice('contact:'.length) : userName(who)));
     $('#typing').textContent = !names.length ? ''
       : names.length === 1 ? `${names[0]} está digitando…`
       : names.length <= 3 ? `${names.join(', ')} estão digitando…` : 'Várias pessoas estão digitando…';
@@ -1486,11 +2441,13 @@
   });
 
   function notify(m) {
-    playTone('notify');
+    playNotificationSound();
     if (!('Notification' in window) || Notification.permission !== 'granted') return;
     if (!document.hidden && document.hasFocus()) return;
     const author = state.users.get(m.author.id)?.displayName || m.author.name;
-    const where = m.scope.type === 'dm' ? 'mensagem direta' : `#${channelById(m.scope.id)?.name || ''}`;
+    const where = m.scope.type === 'dm' ? 'mensagem direta'
+      : m.scope.type === 'support' ? (state.support.get(m.scope.id)?.inbox === 'leads' ? 'lead do site' : 'suporte')
+        : `#${channelById(m.scope.id)?.name || ''}`;
     try {
       const n = new Notification(`${author} (${where})`, { body: m.text.slice(0, 180), tag: keyOf(m.scope) });
       n.onclick = () => { window.focus(); openView(m.scope); n.close(); };
@@ -1890,12 +2847,67 @@
   // -------------------------------------------------------------------------
   let toneCtx = null;
   let toneIdle = null;
+  let notificationBufferPromise = null;
+  let notificationBusyUntil = 0;
+  const notificationSoundUrl = $('#notification-sound-resource')?.src;
+  function loadNotificationBuffer() {
+    if (!notificationBufferPromise) {
+      notificationBufferPromise = fetch(notificationSoundUrl)
+        .then((response) => {
+          if (!response.ok) throw new Error('Não foi possível carregar o som de notificação.');
+          return response.arrayBuffer();
+        })
+        .then((data) => {
+          toneCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+          return toneCtx.decodeAudioData(data);
+        })
+        .catch((err) => {
+          notificationBufferPromise = null;
+          console.error('[uvoz] erro carregando o som de notificação:', err);
+          return null;
+        });
+    }
+    return notificationBufferPromise;
+  }
+
+  function playNotificationSound() {
+    try {
+      toneCtx ||= new (window.AudioContext || window.webkitAudioContext)();
+      if (toneCtx.state === 'suspended') toneCtx.resume().catch((err) => {
+        console.error('[uvoz] não foi possível iniciar o áudio de notificação:', err);
+      });
+      clearTimeout(toneIdle);
+      loadNotificationBuffer().then((buffer) => {
+        if (!buffer) return playTone('notify');
+        const source = toneCtx.createBufferSource();
+        const gain = toneCtx.createGain();
+        const compressor = toneCtx.createDynamicsCompressor();
+        source.buffer = buffer;
+        gain.gain.value = 1.5;
+        compressor.threshold.value = -3;
+        compressor.knee.value = 0;
+        compressor.ratio.value = 12;
+        compressor.attack.value = 0.003;
+        compressor.release.value = 0.15;
+        source.connect(gain).connect(compressor).connect(toneCtx.destination);
+        source.start();
+        notificationBusyUntil = performance.now() + buffer.duration * 1000;
+        toneIdle = setTimeout(() => toneCtx.suspend().catch((err) => {
+          console.error('[uvoz] não foi possível suspender o áudio:', err);
+        }), (buffer.duration + 1) * 1000);
+      });
+    } catch (err) {
+      console.error('[uvoz] erro ao reproduzir o som de notificação:', err);
+    }
+  }
+
   function playTone(kind) {
     try {
       toneCtx ||= new (window.AudioContext || window.webkitAudioContext)();
       if (toneCtx.state === 'suspended') toneCtx.resume().catch(() => {});
       clearTimeout(toneIdle); // libera o dispositivo de áudio quando não há som tocando
-      toneIdle = setTimeout(() => toneCtx.suspend().catch(() => {}), 1500);
+      const idleDelay = Math.max(1500, notificationBusyUntil - performance.now() + 500);
+      toneIdle = setTimeout(() => toneCtx.suspend().catch(() => {}), idleDelay);
       const notes = { join: [523, 784], leave: [784, 523], mute: [440], unmute: [660], notify: [880, 1175] }[kind] || [600];
       let t = toneCtx.currentTime;
       for (const f of notes) {
@@ -1914,10 +2926,18 @@
     } catch { /* sem áudio */ }
   }
 
+  loadNotificationBuffer();
+
   // -------------------------------------------------------------------------
   // Início
   // -------------------------------------------------------------------------
   setAuthMode('login');
   const savedToken = storage.get('uvoz:token');
-  if (savedToken) connect(savedToken);
+  const resetToken = resetTokenFromUrl();
+  if (resetToken) {
+    // Link de redefinição: sai da sessão salva neste navegador (pode ser de outra pessoa) e pede a senha nova.
+    storage.del('uvoz:token');
+    showLogin();
+    openPasswordReset(resetToken);
+  } else if (savedToken) connect(savedToken);
 })();

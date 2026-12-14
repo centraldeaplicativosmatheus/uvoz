@@ -4,6 +4,9 @@
  * - Express serve o front-end (pasta /public) e a API de contas (/api/*).
  * - MySQL guarda usuários, sessões, canais, mensagens, DMs, menções e leitura.
  * - Socket.io cuida de presença, mensagens em tempo real e sinalização WebRTC.
+ * - O namespace "/widget" do Socket.io atende quem escreve pelo widget (public/widget): clientes logados nas
+ *   aplicações caem na seção "Atendimento" e visitantes do site, na seção "Leads". A fila aparece para toda a
+ *   equipe; o conteúdo, só para quem atende cada uma.
  * - Áudio, vídeo e tela trafegam P2P entre os navegadores (com TURN quando preciso).
  */
 const fs = require('fs');
@@ -17,8 +20,9 @@ const { loadDotEnv } = require('./lib/env');
 loadDotEnv(__dirname);
 
 const { createPool, migrate } = require('./lib/db');
-const { Store, scopeKey } = require('./lib/store');
+const { Store, scopeKey, ATTACHMENT_RETENTION_MS } = require('./lib/store');
 const auth = require('./lib/auth');
+const { SupportStore, parseLead, parseHours, isOpen, contactFileType } = require('./lib/support');
 
 // ---------------------------------------------------------------------------
 // Configuração
@@ -29,10 +33,12 @@ const ACCESS_CODE = process.env.ACCESS_CODE || ''; // exigido para criar conta (
 const LEGACY_DATA_FILE = process.env.DATA_FILE || path.join(__dirname, 'data', 'db.json');
 const MAX_PEERS_PER_ROOM = Number(process.env.MAX_PEERS_PER_ROOM) || 8;
 const MAX_MESSAGE_LENGTH = 4000;
-const MAX_ATTACHMENT_SIZE = 15 * 1024 * 1024;
-const MAX_VIDEO_SIZE = 10 * 1024 * 1024;
+const MAX_MESSAGE_ATTACHMENTS = 10 * 1024 * 1024;
+const MAX_PROFILE_AVATAR_SIZE = 10 * 1024 * 1024;
 const UPLOAD_DIR = process.env.UPLOAD_DIR || path.join(__dirname, 'data', 'uploads');
+const AVATAR_DIR = path.join(UPLOAD_DIR, 'avatars');
 const ATTACHMENT_TYPES = {
+  pdf: { mime: 'application/pdf' },
   txt: { mime: 'text/plain' },
   csv: { mime: 'text/csv' },
   xls: { mime: 'application/vnd.ms-excel' },
@@ -41,6 +47,8 @@ const ATTACHMENT_TYPES = {
   doc: { mime: 'application/msword' },
   docx: { mime: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' },
   odt: { mime: 'application/vnd.oasis.opendocument.text' },
+  ppt: { mime: 'application/vnd.ms-powerpoint' },
+  pptx: { mime: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' },
   jpg: { mime: 'image/jpeg' },
   jpeg: { mime: 'image/jpeg' },
   png: { mime: 'image/png' },
@@ -56,6 +64,20 @@ const ATTACHMENT_TYPES = {
   mkv: { mime: 'video/x-matroska', video: true },
 };
 const RESERVED_USERNAMES = new Set(['todos', 'everyone', 'here', 'aqui', 'admin', 'sistema', 'uvoz']);
+const PASSWORD_RESET_MASTER_CODE = String(process.env.PASSWORD_RESET_MASTER_CODE || '');
+// Redefinição automática na tela de login (mesma exigência do cadastro: o código de acesso, se houver). 0 = desligada.
+const PASSWORD_RESET_SELF_SERVICE = !/^(0|false|off|nao|não)$/i.test(String(process.env.PASSWORD_RESET_SELF_SERVICE || '').trim());
+
+// Suporte a clientes (widget)
+const SUPPORT_HOURS = parseHours(process.env.SUPPORT_HOURS, process.env.SUPPORT_TIMEZONE || 'America/Sao_Paulo');
+const SUPPORT_TEAM_NAME = sanitizeText(process.env.SUPPORT_TEAM_NAME, 40) || 'Suporte Unicopag';
+const SUPPORT_TOPICS = (process.env.SUPPORT_TOPICS ?? 'Saques,Vendas e cobranças,Minha conta,Outro assunto')
+  .split(',').map((topic) => sanitizeText(topic, 40)).filter(Boolean).slice(0, 6);
+// Leads do site: sem LEADS_HOURS, vale o mesmo horário do suporte.
+const LEADS_HOURS = process.env.LEADS_HOURS == null
+  ? SUPPORT_HOURS : parseHours(process.env.LEADS_HOURS, process.env.SUPPORT_TIMEZONE || 'America/Sao_Paulo');
+const LEADS_TEAM_NAME = sanitizeText(process.env.LEADS_TEAM_NAME, 40) || 'Equipe Unicopag';
+const MAX_LEAD_MESSAGE_LENGTH = 2000;
 
 function parseIceServers() {
   const fallback = [{ urls: ['stun:stun.l.google.com:19302', 'stun:stun1.l.google.com:19302'] }];
@@ -107,7 +129,7 @@ app.use(express.json({ limit: '20kb' }));
 // O index.html é sempre revalidado e aponta para os arquivos com "?v=<hash do conteúdo>";
 // com o hash certo na URL eles são servidos com cache de 1 ano (o hash muda a cada deploy).
 const PUBLIC_DIR = path.join(__dirname, 'public');
-const VERSIONED = ['styles.css', 'rtc.js', 'app.js'];
+const VERSIONED = ['styles.css', 'rtc.js', 'app.js', 'sounds/message-notification.mp3'];
 const SIO_VERSION = require('socket.io/package.json').version;
 const assets = { stamp: '', html: '', hash: {} };
 
@@ -132,10 +154,16 @@ function loadAssets() {
 app.get(['/', '/index.html'], (_req, res) => {
   res.set('Cache-Control', 'no-cache').type('html').send(loadAssets().html);
 });
+// Central de Ajuda (tutoriais públicos para os clientes): /ajuda e /ajuda/<tutorial> abrem a
+// mesma página, que lê public/ajuda/tutoriais.json.
+app.get(['/ajuda', '/ajuda/:slug'], (req, res, next) => {
+  if (req.params.slug && !/^[a-z0-9-]+$/.test(req.params.slug)) return next();
+  res.set('Cache-Control', 'no-cache').sendFile(path.join(PUBLIC_DIR, 'ajuda', 'index.html'));
+});
 app.use(express.static(PUBLIC_DIR, {
   index: false,
   setHeaders(res, filePath) {
-    const name = path.basename(filePath);
+    const name = path.relative(PUBLIC_DIR, filePath).replace(/\\/g, '/');
     const v = res.req.query.v;
     if (VERSIONED.includes(name) && v && v === loadAssets().hash[name]) {
       res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
@@ -165,6 +193,136 @@ const isOnline = (userId) => (userSockets.get(userId)?.size || 0) > 0;
 const emptyMedia = () => ({ mic: false, cam: false, screen: false, cameraStreamId: null, screenStreamId: null });
 
 // ---------------------------------------------------------------------------
+// Suporte a clientes: o que é compartilhado entre o widget e a caixa de Suporte
+// ---------------------------------------------------------------------------
+const support = new SupportStore(pool, store);
+const widget = io.of('/widget'); // clientes; isolado do namespace padrão, que é só da equipe
+/**
+ * As duas filas. `room` reúne os sockets de quem atende (namespace padrão) e `event` avisa a equipe de que
+ * uma conversa mudou; `widgetRoom` reúne, no namespace do widget, quem escreve para aquela fila.
+ */
+const INBOXES = {
+  support: {
+    room: 'support', event: 'support:upsert', widgetRoom: 'inbox:support',
+    hours: SUPPORT_HOURS, teamName: SUPPORT_TEAM_NAME, topics: SUPPORT_TOPICS, attachments: true,
+  },
+  // Visitantes anônimos não enviam arquivos: o widget do site é público.
+  leads: {
+    room: 'leads', event: 'lead:upsert', widgetRoom: 'inbox:leads',
+    hours: LEADS_HOURS, teamName: LEADS_TEAM_NAME, topics: [], attachments: false,
+  },
+};
+// Versão do formato do "init" que o app.js desta versão entende (enviada por ele na conexão).
+// Abas abertas antes de um deploy continuam com o app.js antigo até serem recarregadas.
+const CLIENT_VERSION = 5;
+const contactRoom = (appId, externalId) => `contact:${appId}:${externalId}`;
+const roomOfConversation = (conversation) => contactRoom(conversation.app.id, conversation.contact.externalId);
+const firstName = (name) => String(name || '').trim().split(/\s+/)[0] || 'Suporte';
+
+/** O que o widget mostra sobre a equipe: online só dentro do horário e com algum atendente conectado. */
+function supportTeam(inbox) {
+  const box = INBOXES[inbox];
+  const open = isOpen(box.hours);
+  return {
+    name: box.teamName,
+    online: open && [...support.agents[inbox]].some(isOnline),
+    hours: open ? null : `Respondemos ${box.hours.text}`,
+  };
+}
+
+const lastTeamState = {};
+function broadcastSupportTeam() {
+  for (const [inbox, box] of Object.entries(INBOXES)) {
+    const team = supportTeam(inbox);
+    const snapshot = JSON.stringify(team);
+    if (snapshot === lastTeamState[inbox]) continue;
+    lastTeamState[inbox] = snapshot;
+    widget.to(box.widgetRoom).emit('team:updated', team);
+  }
+}
+
+/**
+ * Avisa a equipe de que um atendimento mudou. Quem atende recebe a conversa completa; os demais
+ * recebem só o que aparece na fila (nome do cliente e situação), sem dados de contato.
+ */
+function emitSupportUpsert(conversation) {
+  const box = INBOXES[conversation.inbox];
+  const rooms = conversationRooms(conversation);
+  io.to(rooms).emit(box.event, conversation);
+  io.except(rooms).emit(box.event, support.queueItem(conversation));
+}
+
+/**
+ * Salas de quem acompanha a conversa por dentro: quem atende a fila e o responsável por ela, que pode
+ * ser alguém de fora da fila quando a conversa foi transferida.
+ */
+function conversationRooms(conversation) {
+  const rooms = [INBOXES[conversation.inbox].room];
+  if (conversation.assigneeId) rooms.push(`user:${conversation.assigneeId}`);
+  return rooms;
+}
+
+/**
+ * Leads novos alternam entre quem atende, de preferência entre quem está online. O responsável é
+ * mantido enquanto continuar atendendo leads ou se recebeu a conversa por transferência. Devolve a
+ * conversa, atualizada se mudou.
+ */
+async function assignLead(conversation) {
+  // Quem recebeu a conversa por transferência continua com ela, mesmo sem atender a fila de leads.
+  if (conversation.assigneeId && (conversation.assignedBy || support.isAgent(conversation.assigneeId, 'leads'))) return conversation;
+  const agents = [...support.agents.leads];
+  const online = agents.filter(isOnline);
+  const userId = await support.nextLeadAgent(online.length ? online : agents);
+  if (!userId) return conversation;
+  await support.assign(conversation.id, userId);
+  return support.getConversation(conversation.id);
+}
+
+/** Mensagem no formato do widget: sem dados internos da equipe além do primeiro nome de quem respondeu. */
+function toWidgetMessage(message, clientId) {
+  const from = message.system ? 'system' : message.fromContact ? 'contact' : 'agent';
+  return {
+    id: message.id, from, text: message.text, ts: message.ts, attachments: message.attachments,
+    author: from === 'agent' ? { name: firstName(message.author.name) } : null,
+    ...(clientId ? { clientId } : {}),
+  };
+}
+
+/** Aviso do sistema na conversa, visível para o cliente e para os atendentes. */
+async function supportSystemMessage(conversation, text) {
+  const id = await support.createSystemMessage(conversation.id, text);
+  const { message } = await store.getMessage(id);
+  io.to(conversationRooms(conversation)).emit('message:new', message);
+  widget.to(roomOfConversation(conversation)).emit('message:new', toWidgetMessage(message));
+}
+
+/**
+ * Grava a mensagem de quem escreve pelo widget e avisa a equipe e as outras abas da pessoa.
+ * `socket` é a conexão que enviou (não recebe a própria mensagem de volta); sem ele, todas recebem.
+ * Devolve { message, conversationId } no formato do widget, ou { error }.
+ */
+async function receiveContactMessage({ clientApp, identity, text, attachmentIds, clientId, socket }) {
+  const created = await support.createContactMessage({ app: clientApp, identity, text, attachmentIds, clientId });
+  if (created.error) return created;
+  const { message } = await store.getMessage(created.messageId);
+  const result = { message: toWidgetMessage(message, clientId), conversationId: created.conversationId };
+  if (created.duplicate) return result; // reenvio de algo que já tinha chegado
+
+  let conversation = await support.getConversation(created.conversationId);
+  if (conversation.inbox === 'leads') conversation = await assignLead(conversation);
+  const box = INBOXES[conversation.inbox];
+  const room = roomOfConversation(conversation);
+  emitSupportUpsert(conversation); // antes da mensagem: a conversa pode ser nova
+  io.to(conversationRooms(conversation)).emit('message:new', message);
+  (socket ? socket.to(room) : widget.to(room)).emit('message:new', result.message);
+  if (!isOpen(box.hours) && await support.claimAutoNotice(conversation.id)) {
+    await supportSystemMessage(conversation,
+      `Recebemos sua mensagem. Nosso atendimento funciona ${box.hours.text}, e respondemos assim que voltarmos.`);
+  }
+  return result;
+}
+
+// ---------------------------------------------------------------------------
 // API HTTP de contas
 // ---------------------------------------------------------------------------
 const loginByUser = new auth.RateLimiter(10, 15 * 60 * 1000);
@@ -189,7 +347,7 @@ app.get('/health', asyncRoute(async (_req, res) => {
   res.json({ ok: true, online: userSockets.size, db: 'ok' });
 }));
 
-app.get('/api/config', (_req, res) => res.json({ requiresAccessCode: !!ACCESS_CODE }));
+app.get('/api/config', (_req, res) => res.json({ requiresAccessCode: !!ACCESS_CODE, selfServiceReset: PASSWORD_RESET_SELF_SERVICE }));
 
 app.post('/api/register', asyncRoute(async (req, res) => {
   const ip = clientIp(req);
@@ -198,6 +356,7 @@ app.post('/api/register', asyncRoute(async (req, res) => {
 
   const username = String(req.body?.username || '').trim().toLowerCase();
   const displayName = sanitizeText(req.body?.displayName, 40);
+  const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 255);
   const password = String(req.body?.password || '');
   const accessCode = String(req.body?.accessCode || '');
 
@@ -207,13 +366,17 @@ app.post('/api/register', asyncRoute(async (req, res) => {
   }
   if (RESERVED_USERNAMES.has(username)) return res.status(400).json({ error: 'Esse nome de usuário é reservado.' });
   if (!displayName) return res.status(400).json({ error: 'Informe seu nome.' });
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Informe um email válido.' });
   if (password.length < 8 || password.length > 200) return res.status(400).json({ error: 'A senha deve ter pelo menos 8 caracteres.' });
   if (store.usernames.has(username)) return res.status(409).json({ error: 'Esse usuário já existe.' });
 
   let user;
   try {
-    user = await store.createUser({ username, displayName, passwordHash: await auth.hashPassword(password) });
+    user = await store.createUser({ username, displayName, email, passwordHash: await auth.hashPassword(password) });
   } catch (err) {
+    if (err.code === 'ER_DUP_ENTRY' && String(err.sqlMessage || '').includes('users_email_unique')) {
+      return res.status(409).json({ error: 'Esse email já está vinculado a outra conta.' });
+    }
     if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'Esse usuário já existe.' });
     throw err;
   }
@@ -242,12 +405,222 @@ app.post('/api/login', asyncRoute(async (req, res) => {
   res.json({ token, user: store.publicUser(row) });
 }));
 
+// Redefinição de senha: quem tem o código mestre (administração) gera um link de uso único
+// e envia para a pessoa; ela abre o link, escolhe a senha nova e já entra.
+const resetLinkByIp = new auth.RateLimiter(10, 60 * 60 * 1000);
+const resetTokenByIp = new auth.RateLimiter(30, 15 * 60 * 1000);
+const sameSecret = (a, b) => {
+  const [ha, hb] = [a, b].map((value) => crypto.createHash('sha256').update(String(value)).digest());
+  return crypto.timingSafeEqual(ha, hb);
+};
+
+// Redefinição automática: a pessoa informa o nome (ou usuário/email) e a senha nova, com a mesma
+// exigência do cadastro (código de acesso da empresa, quando configurado), e já entra.
+const selfResetByIp = new auth.RateLimiter(10, 60 * 60 * 1000);
+const plainText = (value) => String(value || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase().replace(/\s+/g, ' ').trim();
+
+async function findAccountsForReset(login) {
+  const typed = String(login || '').trim().toLowerCase().replace(/^@/, '');
+  if (store.usernames.has(typed)) return [store.users.get(store.usernames.get(typed))];
+  if (typed.includes('@')) {
+    const row = await store.findUserByEmail(typed);
+    return row ? [store.users.get(row.id)].filter(Boolean) : [];
+  }
+  const wanted = plainText(login);
+  if (wanted.length < 2) return [];
+  const all = [...store.users.values()];
+  const exact = all.filter((u) => plainText(u.displayName) === wanted);
+  if (exact.length) return exact;
+  const words = wanted.split(' ');
+  return all.filter((u) => {
+    const name = ` ${plainText(u.displayName)} ${plainText(u.username).replace(/[._-]+/g, ' ')}`;
+    return words.every((word) => name.includes(` ${word}`));
+  });
+}
+
+app.post('/api/password-reset/self', asyncRoute(async (req, res) => {
+  const ip = clientIp(req);
+  if (!PASSWORD_RESET_SELF_SERVICE) return res.status(403).json({ error: 'Peça um link de redefinição ao administrador do UVoz.' });
+  if (selfResetByIp.blocked(ip)) return res.status(429).json({ error: 'Muitas tentativas. Aguarde um pouco antes de tentar de novo.' });
+  const login = String(req.body?.login || '').slice(0, 255);
+  const password = String(req.body?.password || '');
+  if (!login.trim()) return res.status(400).json({ error: 'Digite seu nome, usuário ou email.' });
+  if (password.length < 8 || password.length > 200) return res.status(400).json({ error: 'A senha deve ter pelo menos 8 caracteres.' });
+  if (ACCESS_CODE && !sameSecret(req.body?.accessCode || '', ACCESS_CODE)) {
+    selfResetByIp.hit(ip);
+    return res.status(403).json({ error: 'Código de acesso da empresa incorreto.' });
+  }
+  const matches = await findAccountsForReset(login);
+  if (!matches.length) {
+    selfResetByIp.hit(ip);
+    return res.status(404).json({ error: 'Não encontramos uma conta com esse nome. Tente o nome que aparece para os colegas, seu usuário ou seu email.' });
+  }
+  if (matches.length > 1) {
+    return res.status(409).json({
+      error: 'Encontramos mais de uma conta. Qual é a sua?',
+      accounts: matches.slice(0, 8).map((u) => ({ username: u.username, displayName: u.displayName })),
+    });
+  }
+  const user = matches[0];
+  selfResetByIp.hit(ip);
+  await store.resetPassword(user.id, await auth.hashPassword(password));
+  loginByUser.reset(`u:${user.username}`);
+  console.log(`[uvoz] senha redefinida na tela de login: @${user.username} (ip ${ip})`);
+  const token = await auth.createSession(pool, user.id, req.headers['user-agent']);
+  res.json({ token, user });
+}));
+
+app.post('/api/password-reset/link', asyncRoute(async (req, res) => {
+  const ip = clientIp(req);
+  if (resetLinkByIp.blocked(ip)) return res.status(429).json({ error: 'Muitas tentativas. Aguarde antes de tentar novamente.' });
+  const login = String(req.body?.username || '').trim().toLowerCase().replace(/^@/, '').slice(0, 255);
+  const masterCode = String(req.body?.masterCode || '');
+  if (!PASSWORD_RESET_MASTER_CODE) return res.status(503).json({ error: 'A redefinição de senha não está configurada no servidor.' });
+  if (!login || !masterCode) return res.status(400).json({ error: 'Informe o usuário e o código mestre.' });
+  if (!sameSecret(masterCode, PASSWORD_RESET_MASTER_CODE)) {
+    resetLinkByIp.hit(ip);
+    return res.status(401).json({ error: 'Código mestre incorreto.' });
+  }
+  const user = login.includes('@') ? await store.findUserByEmail(login) : await store.findUserForLogin(login);
+  if (!user) return res.status(404).json({ error: 'Usuário não encontrado. Confira o nome de usuário (o que aparece depois do @).' });
+  const token = await store.createPasswordResetToken(user.id);
+  res.json({
+    token,
+    username: user.username,
+    displayName: user.display_name,
+    expiresInHours: Math.round(store.passwordResetTtlMs / 3600000),
+  });
+}));
+
+app.get('/api/password-reset/:token', asyncRoute(async (req, res) => {
+  const ip = clientIp(req);
+  if (resetTokenByIp.blocked(ip)) return res.status(429).json({ error: 'Muitas tentativas. Aguarde um pouco.' });
+  const reset = await store.getPasswordResetUser(req.params.token);
+  const user = reset && store.users.get(reset.userId);
+  if (!user) {
+    resetTokenByIp.hit(ip);
+    return res.status(404).json({ error: 'Este link de redefinição é inválido, já foi usado ou expirou. Peça um novo.' });
+  }
+  res.json({ username: user.username, displayName: user.displayName });
+}));
+
+app.post('/api/password-reset/complete', asyncRoute(async (req, res) => {
+  const ip = clientIp(req);
+  if (resetTokenByIp.blocked(ip)) return res.status(429).json({ error: 'Muitas tentativas. Aguarde um pouco.' });
+  const password = String(req.body?.password || '');
+  if (password.length < 8 || password.length > 200) return res.status(400).json({ error: 'A senha deve ter pelo menos 8 caracteres.' });
+  const reset = await store.getPasswordResetUser(req.body?.token);
+  const user = reset && store.users.get(reset.userId);
+  const done = user && await store.consumePasswordResetToken(reset.tokenHash, reset.userId, await auth.hashPassword(password));
+  if (!done) {
+    resetTokenByIp.hit(ip);
+    return res.status(404).json({ error: 'Este link de redefinição é inválido, já foi usado ou expirou. Peça um novo.' });
+  }
+  loginByUser.reset(`u:${user.username}`);
+  const token = await auth.createSession(pool, user.id, req.headers['user-agent']);
+  res.json({ token, user });
+}));
+
+app.post('/api/profile/email', asyncRoute(async (req, res) => {
+  const userId = await auth.userIdFromToken(pool, bearer(req));
+  if (!userId || !store.users.has(userId)) return res.status(401).json({ error: 'Sessão inválida.' });
+  const email = String(req.body?.email || '').trim().toLowerCase().slice(0, 255);
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Informe um email válido.' });
+  try {
+    await store.setUserEmail(userId, email);
+  } catch (err) {
+    if (err.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'Esse email já está vinculado a outra conta.' });
+    throw err;
+  }
+  res.json({ ok: true, email });
+}));
+
 app.post('/api/logout', asyncRoute(async (req, res) => {
   await auth.deleteSession(pool, bearer(req));
   res.json({ ok: true });
 }));
 
-app.post('/api/attachments', express.raw({ type: 'application/octet-stream', limit: MAX_ATTACHMENT_SIZE }), asyncRoute(async (req, res) => {
+app.post('/api/profile/avatar', express.raw({ type: 'application/octet-stream', limit: MAX_PROFILE_AVATAR_SIZE }), asyncRoute(async (req, res) => {
+  const userId = await auth.userIdFromToken(pool, bearer(req));
+  if (!userId || !store.users.has(userId)) return res.status(401).json({ error: 'Sessão inválida.' });
+  if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).json({ error: 'Selecione uma imagem válida.' });
+
+  let originalName;
+  try { originalName = decodeURIComponent(String(req.headers['x-file-name'] || '')); }
+  catch { return res.status(400).json({ error: 'Nome de arquivo inválido.' }); }
+  originalName = path.basename(originalName.replace(/[\\/]/g, path.sep))
+    .replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 255);
+  const extension = path.extname(originalName).slice(1).toLowerCase();
+  const mimeType = extension === 'png' ? 'image/png' : ['jpg', 'jpeg'].includes(extension) ? 'image/jpeg' : null;
+  const validSignature = mimeType === 'image/png'
+    ? req.body.length >= 8 && req.body.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+    : mimeType === 'image/jpeg' && req.body.length >= 3 && req.body[0] === 0xff && req.body[1] === 0xd8 && req.body[2] === 0xff;
+  if (!mimeType || !validSignature) return res.status(400).json({ error: 'Use uma imagem PNG ou JPEG válida.' });
+  if (req.body.length > MAX_PROFILE_AVATAR_SIZE) return res.status(413).json({ error: 'A imagem deve ter no máximo 10 MB.' });
+
+  const updatedAt = Math.max(Date.now(), Number(store.users.get(userId).avatarVersion || 0) + 1);
+  const result = await store.setUserAvatar(userId, { data: req.body, mimeType, updatedAt });
+  if (!result) {
+    return res.status(404).json({ error: 'Usuário não encontrado.' });
+  }
+  if (result.previousStorageName) {
+    await fs.promises.unlink(path.join(AVATAR_DIR, result.previousStorageName)).catch((err) => {
+      if (err.code !== 'ENOENT') console.error('[uvoz] erro removendo avatar anterior:', err);
+    });
+  }
+  const user = {
+    ...result.user,
+    online: isOnline(userId),
+    lastSeen: store.lastSeenAt.get(userId) || null,
+  };
+  io.emit('user:updated', user);
+  res.json({ user });
+}));
+
+app.get('/api/users/:id/avatar', asyncRoute(async (req, res) => {
+  const userId = await auth.userIdFromToken(pool, bearer(req));
+  if (!userId || !store.users.has(userId)) return res.status(401).json({ error: 'Sessão inválida.' });
+  const targetId = Number(req.params.id);
+  if (!Number.isSafeInteger(targetId) || targetId <= 0) return res.status(404).json({ error: 'Foto não encontrada.' });
+  const avatar = await store.getUserAvatar(targetId);
+  if (!avatar || !['image/png', 'image/jpeg'].includes(avatar.mimeType)) {
+    return res.status(404).json({ error: 'Foto não encontrada.' });
+  }
+  res.set({
+    'X-Content-Type-Options': 'nosniff',
+    'Cache-Control': 'private, max-age=31536000, immutable',
+    'Content-Type': avatar.mimeType,
+  });
+  if (Buffer.isBuffer(avatar.data)) return res.send(avatar.data);
+  if (!avatar.storageName || !/^[0-9a-f-]{36}$/i.test(avatar.storageName)) {
+    return res.status(404).json({ error: 'Foto não encontrada.' });
+  }
+  let legacyData;
+  try {
+    const filePath = path.join(AVATAR_DIR, avatar.storageName);
+    const stat = await fs.promises.stat(filePath);
+    if (stat.size > MAX_PROFILE_AVATAR_SIZE) {
+      console.error('[uvoz] avatar legado excede o limite permitido:', avatar.storageName);
+      return res.status(500).json({ error: 'Não foi possível carregar a foto.' });
+    }
+    legacyData = await fs.promises.readFile(filePath);
+  } catch (err) {
+    if (err.code === 'ENOENT') return res.status(404).json({ error: 'Foto não encontrada.' });
+    throw err;
+  }
+  if (!legacyData.length) return res.status(404).json({ error: 'Foto não encontrada.' });
+  const migrated = await store.persistLegacyAvatar(targetId, avatar.storageName, legacyData);
+  if (!migrated) {
+    const refreshedAvatar = await store.getUserAvatar(targetId);
+    if (Buffer.isBuffer(refreshedAvatar?.data)) {
+      res.set('Content-Type', refreshedAvatar.mimeType);
+      return res.send(refreshedAvatar.data);
+    }
+  }
+  res.send(legacyData);
+}));
+
+app.post('/api/attachments', express.raw({ type: 'application/octet-stream', limit: MAX_MESSAGE_ATTACHMENTS }), asyncRoute(async (req, res) => {
   const userId = await auth.userIdFromToken(pool, bearer(req));
   if (!userId || !store.users.has(userId)) return res.status(401).json({ error: 'Sessão inválida.' });
   if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).json({ error: 'Arquivo vazio ou inválido.' });
@@ -260,23 +633,14 @@ app.post('/api/attachments', express.raw({ type: 'application/octet-stream', lim
   const extension = path.extname(originalName).slice(1).toLowerCase();
   const type = ATTACHMENT_TYPES[extension];
   if (!originalName || !type) return res.status(400).json({ error: 'Formato de arquivo não permitido.' });
-  if (req.body.length > MAX_ATTACHMENT_SIZE) return res.status(413).json({ error: 'O limite total por mensagem é 15 MB.' });
-  if (type.video && req.body.length > MAX_VIDEO_SIZE) return res.status(413).json({ error: 'Vídeos podem ter no máximo 10 MB.' });
+  if (req.body.length > MAX_MESSAGE_ATTACHMENTS) return res.status(413).json({ error: 'O limite total por mensagem é 10 MB.' });
 
   const id = crypto.randomUUID();
   const storageName = crypto.randomUUID();
-  const filePath = path.join(UPLOAD_DIR, storageName);
-  await fs.promises.mkdir(UPLOAD_DIR, { recursive: true });
-  await fs.promises.writeFile(filePath, req.body, { flag: 'wx' });
-  try {
-    await store.createPendingAttachment({
-      id, storageName, uploaderId: userId, originalName,
-      mimeType: type.mime, size: req.body.length,
-    });
-  } catch (err) {
-    await fs.promises.unlink(filePath).catch(() => {});
-    throw err;
-  }
+  await store.createPendingAttachment({
+    id, storageName, uploaderId: userId, originalName,
+    mimeType: type.mime, size: req.body.length, data: req.body,
+  });
   res.status(201).json({ attachment: { id, name: originalName, size: req.body.length, type: type.mime } });
 }));
 
@@ -288,12 +652,43 @@ app.get('/api/attachments/:id', asyncRoute(async (req, res) => {
   const message = await store.getMessage(attachment.message_id);
   const scope = message && await resolveScope(message.message.scope, userId);
   if (!scope) return res.status(404).json({ error: 'Arquivo não encontrado.' });
-  const filePath = path.join(UPLOAD_DIR, attachment.storage_name);
   res.type(attachment.mime_type);
   res.set('X-Content-Type-Options', 'nosniff');
-  res.download(filePath, attachment.original_name, (err) => {
-    if (err && !res.headersSent) res.status(err.code === 'ENOENT' ? 404 : 500).json({ error: 'Não foi possível baixar o arquivo.' });
-  });
+  if (Buffer.isBuffer(attachment.file_data)) {
+    res.attachment(attachment.original_name);
+    res.set('Content-Type', attachment.mime_type);
+    return res.send(attachment.file_data);
+  }
+  if (!attachment.storage_name || !/^[0-9a-f-]{36}$/i.test(attachment.storage_name)) {
+    console.error('[uvoz] anexo sem dados armazenados e com identificador legado inválido:', attachment.id);
+    return res.status(500).json({ error: 'Não foi possível carregar o arquivo.' });
+  }
+  const filePath = path.join(UPLOAD_DIR, attachment.storage_name);
+  let data;
+  try {
+    const stat = await fs.promises.stat(filePath);
+    if (stat.size > MAX_MESSAGE_ATTACHMENTS) {
+      console.error('[uvoz] anexo legado excede o limite permitido:', attachment.id);
+      return res.status(500).json({ error: 'Não foi possível carregar o arquivo.' });
+    }
+    data = await fs.promises.readFile(filePath);
+  } catch (err) {
+    if (err.code === 'ENOENT') return res.status(404).json({ error: 'Arquivo não encontrado.' });
+    throw err;
+  }
+  const migrated = await store.persistLegacyAttachmentData(attachment.id, data, Number(attachment.created_at));
+  if (!migrated) {
+    const refreshedAttachment = await store.getAttachment(attachment.id);
+    if (!refreshedAttachment) return res.status(404).json({ error: 'Arquivo não encontrado.' });
+    if (Buffer.isBuffer(refreshedAttachment.file_data)) {
+      res.attachment(refreshedAttachment.original_name);
+      res.set('Content-Type', refreshedAttachment.mime_type);
+      return res.send(refreshedAttachment.file_data);
+    }
+  }
+  res.attachment(attachment.original_name);
+  res.set('Content-Type', attachment.mime_type);
+  return res.send(data);
 }));
 
 // ---------------------------------------------------------------------------
@@ -322,12 +717,20 @@ async function resolveScope(scope, userId) {
     if (!dm || !store.dmMembers(dm).includes(userId)) return null;
     return { type: 'dm', id: dm.id, dm };
   }
+  if (scope?.type === 'support') {
+    // Toda a equipe vê as filas, mas só abre a conversa quem atende a fila dela ou quem a recebeu por
+    // transferência. O responsável (assigneeId) indica de quem é a vez.
+    const conversation = await support.getConversation(scope.id);
+    if (!support.canAccess(userId, conversation)) return null;
+    return { type: 'support', id: conversation.id, conversation };
+  }
   return null;
 }
 
 /** Envia um evento para quem pode ver o scope. */
 function emitToScope(scope, event, payload) {
   if (scope.type === 'channel') return io.emit(event, payload);
+  if (scope.type === 'support') return io.to(conversationRooms(scope.conversation)).emit(event, payload);
   const [a, b] = store.dmMembers(scope.dm);
   io.to(`user:${a}`).to(`user:${b}`).emit(event, payload);
 }
@@ -341,6 +744,10 @@ io.on('connection', async (socket) => {
   const firstSocket = userSockets.get(userId).size === 0;
   userSockets.get(userId).add(socket.id);
   if (firstSocket) socket.broadcast.emit('presence', { userId, online: true });
+  // Filas (suporte, leads) que este usuário atende.
+  const myInboxes = Object.keys(INBOXES).filter((inbox) => support.isAgent(userId, inbox));
+  for (const inbox of myInboxes) socket.join(INBOXES[inbox].room);
+  if (myInboxes.length && firstSocket) broadcastSupportTeam();
 
   // Registrado antes de qualquer await para não perder uma desconexão rápida.
   socket.on('disconnect', () => {
@@ -352,6 +759,7 @@ io.on('connection', async (socket) => {
         userSockets.delete(userId);
         io.emit('presence', { userId, online: false, lastSeen: Date.now() });
         store.touchUser(userId).catch(() => {});
+        if (myInboxes.length) broadcastSupportTeam();
       }
     }
   });
@@ -417,9 +825,20 @@ io.on('connection', async (socket) => {
     if (!scope) return { error: 'Conversa não encontrada.' };
     const text = sanitizeText(p.text, MAX_MESSAGE_LENGTH);
     const attachmentIds = Array.isArray(p.attachmentIds) ? p.attachmentIds : [];
+    // O widget do cliente não mostra citações, então atendimentos não usam "responder a".
+    const replyToId = p.replyToId == null || scope.type === 'support' ? null : Number(p.replyToId);
+    if (replyToId !== null && (!Number.isSafeInteger(replyToId) || replyToId <= 0)) {
+      return { error: 'Mensagem respondida inválida.' };
+    }
     if (!text && !attachmentIds.length) return { error: 'Mensagem vazia.' };
-    const message = await store.createMessage(scope, userId, text, attachmentIds);
+    const message = await store.createMessage(scope, userId, text, attachmentIds, replyToId);
     if (message.error) return message;
+    if (scope.type === 'support') {
+      const conversation = await support.getConversation(scope.id);
+      scope.conversation = conversation; // a mensagem pode ter reaberto a conversa
+      emitSupportUpsert(conversation);
+      widget.to(roomOfConversation(conversation)).emit('message:new', toWidgetMessage(message));
+    }
     if (scope.type === 'dm') {
       for (const member of store.dmMembers(scope.dm)) {
         io.to(`user:${member}`).emit('dm:upsert', store.publicDm({ ...scope.dm, last_message_at: message.ts }, member));
@@ -434,6 +853,7 @@ io.on('connection', async (socket) => {
     if (!found || found.row.author_id !== userId) return { error: 'Você só pode editar suas mensagens.' };
     const scope = await resolveScope(found.message.scope, userId);
     if (!scope) return { error: 'Conversa não encontrada.' };
+    if (scope.type === 'support') return { error: 'Mensagens enviadas a clientes não podem ser editadas.' };
     const text = sanitizeText(p.text, MAX_MESSAGE_LENGTH);
     if (!text) return { error: 'Mensagem vazia.' };
     const message = await store.editMessage(found.message.id, text, scope.type === 'channel');
@@ -443,16 +863,38 @@ io.on('connection', async (socket) => {
 
   on('message:delete', async (p) => {
     const found = await store.getMessage(p.id);
-    if (!found || found.row.author_id !== userId) return { error: 'Você só pode apagar suas mensagens.' };
-    const scope = await resolveScope(found.message.scope, userId);
-    if (!scope) return { error: 'Conversa não encontrada.' };
+    // Mensagem escrita por cliente ou lead: só quem tem a permissão apaga, mesmo sem atender a fila
+    // (a prévia da conversa já é visível para toda a equipe).
+    const fromContact = found?.message.scope.type === 'support' && found.message.fromContact;
+    let scope;
+    if (fromContact) {
+      if (!support.canDeleteContactMessages(userId)) return { error: 'Você não tem permissão para apagar mensagens de clientes.' };
+      const conversation = await support.getConversation(found.message.scope.id);
+      if (!conversation) return { error: 'Conversa não encontrada.' };
+      scope = { type: 'support', id: conversation.id, conversation };
+    } else {
+      if (!found || found.row.author_id !== userId) return { error: 'Você só pode apagar suas mensagens.' };
+      scope = await resolveScope(found.message.scope, userId);
+      if (!scope) return { error: 'Conversa não encontrada.' };
+      if (scope.type === 'support') return { error: 'Mensagens enviadas a clientes não podem ser apagadas.' };
+    }
     const storedFiles = await store.deleteMessage(found.message.id);
     for (const storageName of storedFiles) {
       await fs.promises.unlink(path.join(UPLOAD_DIR, storageName)).catch((err) => {
         if (err.code !== 'ENOENT') console.error('[uvoz] erro removendo anexo:', err);
       });
     }
-    emitToScope(scope, 'message:deleted', { id: found.message.id, scope: found.message.scope });
+    const payload = { id: found.message.id, scope: found.message.scope };
+    if (fromContact) {
+      const { conversation } = scope;
+      console.log(`[uvoz] ${me.username} apagou a mensagem ${payload.id} de "${conversation.contact.name}" (atendimento ${conversation.id})`);
+      // Quem apagou pode não atender a fila: recebe a confirmação na própria sala.
+      io.to([...conversationRooms(conversation), `user:${userId}`]).emit('message:deleted', payload);
+      widget.to(roomOfConversation(conversation)).emit('message:deleted', { id: payload.id });
+      emitSupportUpsert(conversation); // descarta a prévia que a equipe tem em cache
+    } else {
+      emitToScope(scope, 'message:deleted', payload);
+    }
     return { ok: true };
   });
 
@@ -470,11 +912,53 @@ io.on('connection', async (socket) => {
     if (!scope) return { ok: false };
     const payload = { scope: { type: scope.type, id: scope.id }, userId };
     if (scope.type === 'channel') socket.broadcast.emit('typing', payload);
-    else {
+    else if (scope.type === 'support') {
+      socket.to(conversationRooms(scope.conversation)).emit('typing', payload);
+      widget.to(roomOfConversation(scope.conversation)).emit('typing', { name: firstName(me.displayName) });
+    } else {
       const other = store.dmMembers(scope.dm).find((m) => m !== userId);
       if (other) io.to(`user:${other}`).emit('typing', payload);
     }
     return { ok: true };
+  });
+
+  // ----- Atendimentos de suporte ---------------------------------------------
+  on('support:status', async (p) => {
+    const scope = await resolveScope({ type: 'support', id: p.id }, userId);
+    if (!scope) return { error: 'Atendimento não encontrado.' };
+    const status = p.status === 'resolved' ? 'resolved' : 'open';
+    const changed = await support.setStatus(scope.id, status, userId);
+    const conversation = await support.getConversation(scope.id);
+    if (changed) {
+      emitSupportUpsert(conversation);
+      if (status === 'resolved') await supportSystemMessage(conversation, 'Atendimento encerrado');
+    }
+    return { conversation };
+  });
+
+  // Quem atende a fila assume uma conversa que estava com outra pessoa (ou sem ninguém).
+  on('support:take', async (p) => {
+    const scope = await resolveScope({ type: 'support', id: p.id }, userId);
+    if (!scope) return { error: 'Atendimento não encontrado.' };
+    if (scope.conversation.assigneeId === userId) return { conversation: scope.conversation };
+    return { conversation: await transferConversation(scope.conversation, userId, userId) };
+  });
+
+  // Passa a conversa para outra pessoa da equipe, que passa a abri-la e respondê-la mesmo sem atender a fila.
+  on('support:transfer', async (p) => {
+    const scope = await resolveScope({ type: 'support', id: p.id }, userId);
+    if (!scope) return { error: 'Atendimento não encontrado.' };
+    const toUserId = Number(p.userId);
+    if (!store.users.has(toUserId)) return { error: 'Pessoa não encontrada.' };
+    if (scope.conversation.assigneeId === toUserId) return { error: 'A conversa já está com essa pessoa.' };
+    return { conversation: await transferConversation(scope.conversation, toUserId, userId) };
+  });
+
+  // Prévia da conversa para quem passa o mouse na fila: toda a equipe vê, sem abrir nem responder.
+  on('support:preview', async (p) => {
+    const conversation = await support.getConversation(p.id);
+    if (!conversation) return { error: 'Atendimento não encontrado.' };
+    return support.preview(conversation.id);
   });
 
   // ----- Mensagens diretas -------------------------------------------------
@@ -539,23 +1023,48 @@ io.on('connection', async (socket) => {
   // ----- Estado inicial ------------------------------------------------------
   // Enviado depois de registrar os handlers: o que o cliente emitir logo após conectar não se perde.
   try {
-    const dms = await store.listDms(userId);
-    const [unread, initial] = await Promise.all([
-      store.unreadSummary(userId, dms),
+    // Cada fila aparece para toda a equipe quando há alguém definido para atendê-la.
+    const [dms, supportConversations, leadConversations] = await Promise.all([
+      store.listDms(userId),
+      support.agents.support.size ? support.listConversations('support') : null,
+      support.agents.leads.size ? support.listConversations('leads') : null,
+    ]);
+    const isSupportAgent = myInboxes.includes('support');
+    const isLeadAgent = myInboxes.includes('leads');
+    // null quando a fila não está em uso. Quem atende (canAnswer) recebe os dados de contato e abre as
+    // conversas; os demais veem a fila e abrem só as conversas transferidas para eles.
+    const queueFor = (inbox, conversations, canAnswer) => conversations && {
+      canAnswer,
+      agentIds: [...support.agents[inbox]],
+      conversations: conversations.map((c) => (canAnswer || c.assigneeId === userId ? c : support.queueItem(c))),
+    };
+    // Conversas que este usuário abre: as das filas que atende e as que recebeu por transferência.
+    const answerable = [...(supportConversations || []), ...(leadConversations || [])].filter((c) => support.canAccess(userId, c));
+    const [unread, initial, ownEmail] = await Promise.all([
+      store.unreadSummary(userId, dms, answerable.map((c) => c.id)),
       initialMessages(socket.handshake.auth?.view, userId),
+      store.getUserEmail(userId),
     ]);
     socket.emit('init', {
-      me,
+      me: { ...me, email: ownEmail, support: isSupportAgent, leads: isLeadAgent, canDeleteSupport: support.canDeleteContactMessages(userId) },
       socketId: socket.id,
       channels: store.listChannels(),
       users: [...store.users.values()].map((u) => ({ ...u, online: isOnline(u.id), lastSeen: store.lastSeenAt.get(u.id) || null })),
       voice: [...voiceStates.values()],
       dms,
+      // Formato antigo (lista só para quem atende), mantido para abas abertas antes da fila para toda a equipe.
+      support: isSupportAgent ? supportConversations : null,
+      supportQueue: queueFor('support', supportConversations, isSupportAgent),
+      leadQueue: queueFor('leads', leadConversations, isLeadAgent),
       unread,
       initial, // mensagens da conversa que o cliente vai abrir (economiza uma ida e volta)
       iceServers: iceServersFor(socket.id),
       maxPeersPerRoom: MAX_PEERS_PER_ROOM,
     });
+    // Aba de quem atende carregada antes desta versão: funciona no formato antigo, mas só vê as filas novas ao recarregar.
+    if ((myInboxes.length || answerable.length) && !(Number(socket.handshake.auth?.client) >= CLIENT_VERSION)) {
+      socket.emit('fatal', { error: 'O UVoz foi atualizado. Recarregue a página (Ctrl+R) para usar as novidades do atendimento.' });
+    }
   } catch (err) {
     console.error('[uvoz] erro ao iniciar sessão:', err);
     socket.emit('fatal', { error: 'Não foi possível carregar seus dados.' });
@@ -563,10 +1072,27 @@ io.on('connection', async (socket) => {
   }
 });
 
+/**
+ * Troca o responsável pela conversa e avisa a equipe. Quem a recebe de outra pessoa ganha o aviso e a
+ * contagem de mensagens que ainda não leu; quem a perde e não atende a fila volta a ver só a fila.
+ */
+async function transferConversation(previous, toUserId, byUserId) {
+  await support.assign(previous.id, toUserId, byUserId);
+  const conversation = await support.getConversation(previous.id);
+  emitSupportUpsert(conversation);
+  if (toUserId !== byUserId) {
+    const unread = await store.unreadSummary(toUserId, [], [conversation.id]);
+    io.to(`user:${toUserId}`).emit('support:transferred', {
+      id: conversation.id, byUserId, unread: unread[`s:${conversation.id}`] || null,
+    });
+  }
+  return conversation;
+}
+
 /** Primeira página da conversa que o cliente tinha aberta; null em qualquer problema. */
 async function initialMessages(view, userId) {
   try {
-    if (!view || typeof view !== 'object' || !['channel', 'dm'].includes(view.type)) return null;
+    if (!view || typeof view !== 'object' || !['channel', 'dm', 'support'].includes(view.type)) return null;
     if (!['string', 'number'].includes(typeof view.id)) return null;
     const scope = await resolveScope({ type: view.type, id: view.id }, userId);
     if (!scope) return null;
@@ -576,6 +1102,193 @@ async function initialMessages(view, userId) {
     return null;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Widget: clientes das aplicações conectadas e visitantes do site
+// ---------------------------------------------------------------------------
+const widgetMessagesByContact = new auth.RateLimiter(20, 60 * 1000);
+const widgetUploadsByContact = new auth.RateLimiter(30, 10 * 60 * 1000);
+const visitorsByIp = new auth.RateLimiter(8, 60 * 60 * 1000);
+
+// O que o widget do site mostra antes de o visitante se identificar. Sem autenticação: só dados públicos.
+app.get('/api/widget/apps/:id', asyncRoute(async (req, res) => {
+  const clientApp = await support.getApp(req.params.id);
+  if (!clientApp || clientApp.inbox !== 'leads') return res.status(404).json({ error: 'Chat indisponível.' });
+  res.set('Cache-Control', 'no-store').json({ team: supportTeam('leads') });
+}));
+
+/**
+ * O visitante do site se identifica (nome e WhatsApp) e envia a primeira mensagem. Cria o contato, a
+ * conversa na fila de leads e devolve a chave com que o widget passa a se conectar.
+ */
+app.post('/api/widget/visitors', asyncRoute(async (req, res) => {
+  const clientApp = await support.getApp(req.body?.app);
+  if (!clientApp || clientApp.inbox !== 'leads') return res.status(404).json({ error: 'Chat indisponível.' });
+  const ip = clientIp(req);
+  if (visitorsByIp.blocked(ip)) return res.status(429).json({ error: 'Muitas tentativas. Tente de novo mais tarde.' });
+
+  const parsed = parseLead(req.body);
+  if (parsed.error) return res.status(400).json({ error: parsed.error });
+  const text = sanitizeText(req.body?.message, MAX_LEAD_MESSAGE_LENGTH);
+  if (!text) return res.status(400).json({ error: 'Escreva sua mensagem.' });
+  visitorsByIp.hit(ip);
+
+  const visitor = await support.createVisitor(clientApp.id, parsed.lead);
+  const sent = await receiveContactMessage({
+    clientApp, identity: visitor.identity, text, attachmentIds: [], clientId: null,
+  });
+  if (sent.error) return res.status(400).json({ error: sent.error });
+  res.status(201).json({ token: visitor.token });
+}));
+
+widget.use(async (socket, next) => {
+  try {
+    const result = await support.authenticate(socket.handshake.auth?.app, socket.handshake.auth?.token);
+    if (result.error) return next(new Error(result.error));
+    socket.data.app = result.app;
+    socket.data.identity = result.identity;
+    next();
+  } catch (err) {
+    console.error('[uvoz] erro na autenticação do widget:', err);
+    next(new Error('ERRO_SERVIDOR'));
+  }
+});
+
+widget.on('connection', async (socket) => {
+  const { app: clientApp, identity } = socket.data;
+  const box = INBOXES[clientApp.inbox];
+  const room = contactRoom(clientApp.id, identity.id);
+  const limitKey = `${clientApp.id}:${identity.id}`;
+  let conversationId = null; // só existe depois da primeira mensagem do cliente
+  socket.join([room, box.widgetRoom]);
+
+  const on = (event, fn) => socket.on(event, async (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    try {
+      reply((await fn(payload || {})) ?? { ok: true });
+    } catch (err) {
+      console.error(`[uvoz] erro em widget ${event}:`, err);
+      reply({ error: 'Erro interno. Tente novamente.' });
+    }
+  });
+
+  const findConversation = async () => {
+    const contact = await support.findContact(clientApp.id, identity.id);
+    const conversation = contact ? await support.getConversationByContact(contact.id) : null;
+    conversationId = conversation?.id || null;
+    return conversation;
+  };
+
+  on('message:send', async (p) => {
+    if (widgetMessagesByContact.blocked(limitKey)) return { error: 'Muitas mensagens em pouco tempo. Aguarde um instante.' };
+    widgetMessagesByContact.hit(limitKey);
+    const text = sanitizeText(p.text, MAX_MESSAGE_LENGTH);
+    const attachmentIds = Array.isArray(p.attachmentIds) ? p.attachmentIds : [];
+    const clientId = typeof p.clientId === 'string' && /^[\w-]{1,40}$/.test(p.clientId) ? p.clientId : null;
+    if (!text && !attachmentIds.length) return { error: 'Mensagem vazia.' };
+    if (attachmentIds.length && !box.attachments) return { error: 'Este chat não aceita arquivos.' };
+
+    const sent = await receiveContactMessage({ clientApp, identity, text, attachmentIds, clientId, socket });
+    if (sent.error) return sent;
+    conversationId = sent.conversationId;
+    return { message: sent.message };
+  });
+
+  on('messages:get', async (p) => {
+    const conversation = await findConversation();
+    if (!conversation) return { messages: [], hasMore: false };
+    const page = await store.getMessages({ type: 'support', id: conversation.id }, Number(p.before) || undefined);
+    return { messages: page.messages.map((m) => toWidgetMessage(m)), hasMore: page.hasMore };
+  });
+
+  socket.on('typing', () => {
+    if (!conversationId) return;
+    // Mesmo corte de 40 caracteres do nome gravado nas mensagens, para o "digitando" sumir quando a mensagem chega.
+    io.to(box.room).emit('typing', { scope: { type: 'support', id: conversationId }, userId: null, name: identity.name.slice(0, 40) });
+  });
+
+  socket.on('read:mark', (p) => {
+    const lastId = store.lastIds.get(`s:${conversationId}`) || 0;
+    const messageId = Math.min(Number(p?.messageId) || 0, lastId);
+    if (!conversationId || messageId <= 0) return;
+    support.markContactRead(conversationId, messageId)
+      .catch((err) => console.error('[uvoz] erro em widget read:mark:', err));
+  });
+
+  // Estado inicial, depois de registrar os handlers.
+  try {
+    const conversation = await findConversation();
+    const page = conversation
+      ? await store.getMessages({ type: 'support', id: conversation.id })
+      : { messages: [], hasMore: false };
+    socket.emit('init', {
+      contact: { name: identity.name },
+      team: supportTeam(clientApp.inbox),
+      topics: box.topics,
+      features: { attachments: box.attachments },
+      messages: page.messages.map((m) => toWidgetMessage(m)),
+      hasMore: page.hasMore,
+      lastReadId: conversation?.contactLastReadId || 0,
+    });
+  } catch (err) {
+    console.error('[uvoz] erro ao iniciar o widget:', err);
+    socket.disconnect(true);
+  }
+});
+
+/** Autentica uma requisição HTTP do widget. Responde 401 e devolve null se o token não vale. */
+async function widgetSession(req, res) {
+  const result = await support.authenticate(req.headers['x-widget-app'], bearer(req));
+  if (!result.error) return result;
+  res.status(401).json({
+    code: result.error,
+    error: result.error === 'TOKEN_EXPIRADO' ? 'Sua sessão expirou.' : 'Acesso não autorizado.',
+  });
+  return null;
+}
+
+app.post('/api/widget/attachments', express.raw({ type: 'application/octet-stream', limit: MAX_MESSAGE_ATTACHMENTS }), asyncRoute(async (req, res) => {
+  const session = await widgetSession(req, res);
+  if (!session) return;
+  if (!INBOXES[session.app.inbox].attachments) return res.status(403).json({ error: 'Este chat não aceita arquivos.' });
+  const limitKey = `${session.app.id}:${session.identity.id}`;
+  if (widgetUploadsByContact.blocked(limitKey)) return res.status(429).json({ error: 'Muitos arquivos em pouco tempo. Aguarde alguns minutos.' });
+  widgetUploadsByContact.hit(limitKey);
+  if (!Buffer.isBuffer(req.body) || !req.body.length) return res.status(400).json({ error: 'Arquivo vazio ou inválido.' });
+
+  let originalName;
+  try { originalName = decodeURIComponent(String(req.headers['x-file-name'] || '')); }
+  catch { return res.status(400).json({ error: 'Nome de arquivo inválido.' }); }
+  originalName = path.basename(originalName.replace(/[\\/]/g, path.sep))
+    .replace(/[\u0000-\u001f\u007f]/g, '').slice(0, 255);
+  const mimeType = originalName ? contactFileType(path.extname(originalName).slice(1).toLowerCase(), req.body) : null;
+  if (!mimeType) return res.status(400).json({ error: 'Formato de arquivo não permitido.' });
+
+  const contact = await support.ensureContact(session.app.id, session.identity);
+  const id = crypto.randomUUID();
+  await store.createPendingAttachment({
+    id, storageName: crypto.randomUUID(), contactId: contact.id, originalName,
+    mimeType, size: req.body.length, data: req.body,
+  });
+  res.status(201).json({ attachment: { id, name: originalName, size: req.body.length, type: mimeType } });
+}));
+
+app.get('/api/widget/attachments/:id', asyncRoute(async (req, res) => {
+  const session = await widgetSession(req, res);
+  if (!session) return;
+  const notFound = () => res.status(404).json({ error: 'Arquivo não encontrado.' });
+  if (!/^[0-9a-f-]{36}$/i.test(req.params.id)) return notFound();
+  const [contact, attachment] = await Promise.all([
+    support.findContact(session.app.id, session.identity.id),
+    store.getAttachment(req.params.id),
+  ]);
+  if (!contact || !attachment || !Buffer.isBuffer(attachment.file_data)) return notFound();
+  if (!(await support.contactCanReadAttachment(contact.id, attachment))) return notFound();
+  res.set('X-Content-Type-Options', 'nosniff');
+  res.attachment(attachment.original_name);
+  res.set('Content-Type', attachment.mime_type);
+  res.send(attachment.file_data);
+}));
 
 function leaveVoice(socket) {
   const state = voiceStates.get(socket.id);
@@ -587,8 +1300,11 @@ function leaveVoice(socket) {
 }
 
 app.use((err, req, res, next) => {
-  if (req.path === '/api/attachments' && err.type === 'entity.too.large') {
-    return res.status(413).json({ error: 'O limite total por mensagem é 15 MB.' });
+  if (['/api/attachments', '/api/widget/attachments'].includes(req.path) && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'O limite total por mensagem é 10 MB.' });
+  }
+  if (req.path === '/api/profile/avatar' && err.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'A imagem deve ter no máximo 10 MB.' });
   }
   console.error('[uvoz] erro HTTP:', err);
   next(err);
@@ -602,10 +1318,17 @@ async function main() {
   await store.loadUsers();
   await store.seedChannels(LEGACY_DATA_FILE);
   await store.loadChannels();
+  await support.loadAgents();
+  await support.loadLastIds(); // depois de loadChannels, que recria o cache de últimos ids
+  setInterval(broadcastSupportTeam, 60 * 1000).unref(); // abertura e fechamento do horário de atendimento
   await fs.promises.mkdir(UPLOAD_DIR, { recursive: true });
-  await store.purgePendingAttachments(UPLOAD_DIR, Date.now() - 24 * 3600 * 1000);
-  setInterval(() => store.purgePendingAttachments(UPLOAD_DIR, Date.now() - 24 * 3600 * 1000)
-    .catch((err) => console.error('[uvoz] erro limpando anexos pendentes:', err)), 60 * 60 * 1000).unref();
+  const runAttachmentCleanup = async () => {
+    await store.purgePendingAttachments(UPLOAD_DIR, Date.now() - 24 * 3600 * 1000);
+    await store.purgeExpiredAttachments(UPLOAD_DIR, Date.now() - ATTACHMENT_RETENTION_MS);
+  };
+  await runAttachmentCleanup().catch((err) => console.error('[uvoz] erro limpando anexos:', err));
+  setInterval(() => runAttachmentCleanup()
+    .catch((err) => console.error('[uvoz] erro limpando anexos:', err)), 60 * 60 * 1000).unref();
   loadAssets();
   await auth.purgeExpiredSessions(pool);
   setInterval(() => auth.purgeExpiredSessions(pool).catch(() => {}), 6 * 3600 * 1000).unref();
@@ -614,6 +1337,9 @@ async function main() {
     console.log(`[uvoz] rodando em http://${HOST}:${PORT}`);
     if (!ACCESS_CODE) console.log('[uvoz] ATENÇÃO: ACCESS_CODE não definido — qualquer pessoa pode criar conta.');
     console.log(`[uvoz] TURN ${TURN_SECRET && TURN_URLS.length ? 'ativo: ' + TURN_URLS.join(', ') : 'desativado (apenas STUN)'}`);
+    for (const [inbox, box] of Object.entries(INBOXES)) {
+      console.log(`[uvoz] ${inbox === 'leads' ? 'leads' : 'suporte'}: ${support.agents[inbox].size} atendente(s); horário ${box.hours ? box.hours.text : 'não configurado (sempre aberto)'}`);
+    }
   });
 }
 
