@@ -358,7 +358,8 @@ escreve pelo widget e a conversa aparece na seção **Atendimento** do UVoz.
    node scripts/support-agent.js kay
    ```
    Para alguém poder **apagar mensagens escritas por clientes e leads** (ofensas, dados enviados por engano),
-   dê a permissão individual — ela vale mesmo para quem não atende a fila, pelo balão de prévia da conversa:
+   dê a permissão individual — ela vale mesmo para quem não atende a fila: um clique na conversa abre um painel
+   com o botão **Apagar** em cada mensagem do cliente (fecha com Esc ou clicando fora):
    ```bash
    node scripts/support-agent.js matheus.macedo --apagar            # concede
    node scripts/support-agent.js matheus.macedo --apagar --remover  # retira

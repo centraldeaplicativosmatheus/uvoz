@@ -783,6 +783,7 @@
       state.support.set(conversation.id, updated);
       previewCache.delete(conversation.id);
       renderSupport();
+      refreshPinnedPreview(conversation.id);
       if (state.view?.type !== 'support' || state.view.id !== conversation.id) return;
       if (canAnswer(updated)) return renderHeader();
       // A conversa aberta foi transferida para outra pessoa e este usuário não atende a fila dela.
@@ -938,7 +939,7 @@
     state.users.set(user.id, updatedUser);
     userIdx = null;
     if (state.me?.id === user.id) {
-      state.me = updatedUser;
+      state.me = { ...state.me, ...updatedUser };
       $('#me-name').textContent = updatedUser.displayName;
       $('#me-status').textContent = `@${updatedUser.username}`;
       renderAvatar($('#me-avatar'), updatedUser);
@@ -1121,16 +1122,21 @@
         ? { role: 'button', tabindex: 0,
           onclick: () => openView({ type: 'support', id: c.id }),
           onkeydown: (e) => e.key === 'Enter' && openView({ type: 'support', id: c.id }) }
-        : {};
+        // Não abre a conversa, mas pode apagar mensagens do cliente: o clique fixa o painel com as opções.
+        : state.me.canDeleteSupport
+          ? { role: 'button', tabindex: 0,
+            onclick: () => togglePinnedPreview(c.id),
+            onkeydown: (e) => e.key === 'Enter' && togglePinnedPreview(c.id) }
+          : {};
       return el('li', {},
         el('div', {
-          class: `channel dm support-row ${isOpen ? '' : 'resolved'} ${openable ? '' : 'readonly'} ${active ? 'active' : ''} ${state.unread.get(key)?.unread ? 'unread' : ''}`,
+          class: `channel dm support-row ${isOpen ? '' : 'resolved'} ${openable ? '' : state.me.canDeleteSupport ? 'moderable' : 'readonly'} ${active || pinnedPreview === c.id ? 'active' : ''} ${state.unread.get(key)?.unread ? 'unread' : ''}`,
           dataset: { key },
           // Sem "title": o balão de prévia (ao passar o mouse ou focar) já traz estes dados e as mensagens.
           'aria-label': [c.contact.name, c.app.name, history, owner ? `com ${mine ? 'você' : owner.displayName}` : null,
             openable ? null : 'só quem atende abre a conversa'].filter(Boolean).join(' · '),
           onmouseenter: (e) => schedulePreview(c.id, e.currentTarget),
-          onmouseleave: leavePreview,
+          onmouseleave: hidePreview,
           onfocus: (e) => schedulePreview(c.id, e.currentTarget),
           onblur: hidePreview,
           ...access,
@@ -1169,30 +1175,56 @@
   let previewTimer = null;
   let previewFor = null; // { id, anchor } da linha sob o mouse
 
+  // Painel fixo: quem pode apagar mensagens de clientes clica na conversa e o balão fica aberto, com as
+  // opções, até clicar fora ou apertar Esc. Não depende de manter o mouse em cima.
+  let pinnedPreview = null; // id da conversa com o painel fixo
+
   function schedulePreview(id, anchor) {
+    if (pinnedPreview != null) return; // o painel fixo não é trocado por passar o mouse em outra linha
     if (!window.matchMedia('(hover: hover)').matches) return; // em telas de toque não há "passar o mouse"
     clearTimeout(previewTimer);
     previewFor = { id, anchor };
     previewTimer = setTimeout(() => showPreview(id, anchor), 350);
   }
 
-  function hidePreview() {
+  /** Fecha a prévia de passar o mouse; o painel fixo só fecha com `force`. */
+  function hidePreview(force) {
+    if (pinnedPreview != null && force !== true) return;
     clearTimeout(previewTimer);
-    clearTimeout(previewLeaveTimer);
+    const wasPinned = pinnedPreview != null;
+    pinnedPreview = null;
     previewFor = null;
     previewPop.hidden = true;
+    if (wasPinned) renderSupport();
   }
 
-  // Quem pode apagar mensagens de clientes usa o botão dentro da prévia: ela espera o mouse chegar.
-  let previewLeaveTimer = null;
-  function leavePreview() {
-    if (!state.me?.canDeleteSupport) return hidePreview();
+  function togglePinnedPreview(id) {
+    if (pinnedPreview === id) return hidePreview(true);
     clearTimeout(previewTimer);
-    clearTimeout(previewLeaveTimer);
-    previewLeaveTimer = setTimeout(hidePreview, 300);
+    pinnedPreview = id;
+    renderSupport(); // marca a linha; a âncora é a linha redesenhada
+    const anchor = document.querySelector(`.support-row[data-key="s:${id}"]`);
+    if (!anchor) return hidePreview(true);
+    previewFor = { id, anchor };
+    showPreview(id, anchor);
   }
-  previewPop.addEventListener('mouseenter', () => clearTimeout(previewLeaveTimer));
-  previewPop.addEventListener('mouseleave', hidePreview);
+
+  /** Redesenha o painel fixo (mensagem nova, apagada, conversa transferida). */
+  function refreshPinnedPreview(id) {
+    if (pinnedPreview !== id) return;
+    previewCache.delete(id);
+    const anchor = previewAnchor(id);
+    if (!anchor || !state.support.has(id)) return hidePreview(true);
+    showPreview(id, anchor);
+  }
+
+  document.addEventListener('pointerdown', (e) => {
+    if (pinnedPreview == null) return;
+    // Clique em outra conversa troca o painel (togglePinnedPreview); fechar aqui redesenharia a linha clicada.
+    if (previewPop.contains(e.target) || e.target.closest?.('.support-row.moderable')) return;
+    hidePreview(true);
+  });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && pinnedPreview != null) hidePreview(true); });
 
   /** Linha da fila sob a prévia aberta; a fila pode ter sido redesenhada desde que o mouse chegou. */
   function previewAnchor(id) {
@@ -1205,12 +1237,14 @@
 
   function showPreview(id, anchor) {
     const conversation = state.support.get(id);
+    anchor = previewAnchor(id) || anchor;
     if (!conversation || !anchor.isConnected) return;
     renderPreview(conversation, previewCache.get(id) || null, anchor);
     if (previewCache.has(id)) return;
     state.socket.emit('support:preview', { id }, (res) => {
       if (res?.error || !res?.messages) {
-        if (previewFor?.id === id) renderPreview(conversation, { error: res?.error || 'Não foi possível carregar a conversa.' }, anchor);
+        const current = previewAnchor(id);
+        if (current) renderPreview(conversation, { error: res?.error || 'Não foi possível carregar a conversa.' }, current);
         return;
       }
       previewCache.set(id, res);
@@ -1226,20 +1260,17 @@
       c.status === 'open' ? (c.inbox === 'leads' ? 'em aberto' : 'em atendimento') : 'atendido',
       done ? `${done} ${done === 1 ? 'atendimento concluído' : 'atendimentos concluídos'}` : null,
       owner ? `com ${owner.id === state.me.id ? 'você' : owner.displayName}` : null].filter(Boolean).join(' · ');
+    const pinned = pinnedPreview === c.id && !!state.me.canDeleteSupport;
     const who = (m) => (m.from === 'contact' ? c.contact.name : firstNameOf(state.users.get(m.authorId)) || 'Equipe');
     const line = (m) => {
       const files = m.files ? `${m.files === 1 ? '📎 1 arquivo' : `📎 ${m.files} arquivos`}` : '';
       if (m.from === 'system') return el('li', { class: 'preview-system' }, m.text);
       return el('li', { class: `preview-msg ${m.from}` },
         el('div', { class: 'preview-author' }, el('strong', {}, who(m)), el('time', { class: 'muted' }, fmtTime(m.ts)),
-          m.from === 'contact' && state.me.canDeleteSupport ? el('button', {
-            type: 'button', class: 'icon-btn small danger', title: 'Apagar', 'aria-label': 'Apagar mensagem do cliente',
-            onclick: () => deleteContactMessage(m.id, () => {
-              previewCache.delete(c.id);
-              const current = previewAnchor(c.id);
-              if (current) showPreview(c.id, current);
-            }),
-          }, svg(ICONS.trash)) : null),
+          pinned && m.from === 'contact' ? el('button', {
+            type: 'button', class: 'preview-delete', 'aria-label': 'Apagar mensagem do cliente',
+            onclick: () => deleteContactMessage(m.id, () => refreshPinnedPreview(c.id)),
+          }, svg(ICONS.trash), 'Apagar') : null),
         el('div', { class: 'preview-text' }, [m.text, files].filter(Boolean).join(' ')));
     };
     const body = !data ? el('p', { class: 'muted preview-note' }, 'Carregando…')
@@ -1251,10 +1282,16 @@
     previewPop.replaceChildren(
       el('header', { class: 'preview-head' },
         avatar({ displayName: c.contact.name, color: c.contact.color }, 'sm'),
-        el('div', { class: 'preview-title' }, el('strong', {}, c.contact.name), el('small', { class: 'muted' }, meta))),
+        el('div', { class: 'preview-title' }, el('strong', {}, c.contact.name), el('small', { class: 'muted' }, meta)),
+        pinned ? el('button', {
+          type: 'button', class: 'icon-btn small', title: 'Fechar', 'aria-label': 'Fechar', onclick: () => hidePreview(true),
+        }, '✕') : null),
       body,
-      canAnswer(c) ? null : el('p', { class: 'muted preview-note' }, 'Só quem atende abre e responde a conversa.'));
-    previewPop.classList.toggle('interactive', !!state.me.canDeleteSupport);
+      pinned ? el('p', { class: 'muted preview-note' }, 'Apague as mensagens do cliente que quiser. Clique fora para fechar.')
+        : canAnswer(c) ? null
+          : el('p', { class: 'muted preview-note' }, state.me.canDeleteSupport
+            ? 'Clique na conversa para apagar mensagens do cliente.' : 'Só quem atende abre e responde a conversa.'));
+    previewPop.classList.toggle('interactive', pinned);
     previewPop.hidden = false;
     // Ao lado da linha, sem sair da tela; as mensagens mais recentes ficam à vista.
     const rect = anchor.getBoundingClientRect();
@@ -1266,7 +1303,7 @@
     const list = previewPop.querySelector('.preview-list');
     if (list) list.scrollTop = list.scrollHeight;
   }
-  $('.sidebar-scroll').addEventListener('scroll', hidePreview, { passive: true });
+  $('.sidebar-scroll').addEventListener('scroll', () => hidePreview(), { passive: true });
 
   const viewedConversation = () => (state.view?.type === 'support' ? state.support.get(state.view.id) : null);
   $('#support-status').addEventListener('click', () => {
